@@ -129,6 +129,7 @@ data class RegionGroup(
     val name: String,
     val regions: List<ClickRegion> = emptyList(),
     val screen: ScreenSpace? = null,
+    val endAction: GroupEndAction = GroupEndAction.NONE,
 ) {
     fun error(): String? {
         if (regions.isEmpty()) return null

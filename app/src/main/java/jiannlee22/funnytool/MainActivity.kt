@@ -109,7 +109,7 @@ fun FunnyTheme(content: @Composable () -> Unit) {
 }
 
 private enum class HomeTab(val title: String) {
-    PERMISSIONS("权限确认"), TIMED("串行计时"), IMAGE("OpenCV 识别"),
+    PERMISSIONS("权限确认"), TIMED("串行计时"), IMAGE("图像识别"),
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
@@ -154,6 +154,7 @@ private fun TimedScreen(model: MainViewModel) {
     var deleting by remember { mutableStateOf<ClickRegion?>(null) }
     var groupAction by remember { mutableStateOf<String?>(null) }
     var groupName by remember { mutableStateOf("") }
+    var endAction by remember { mutableStateOf(GroupEndAction.NONE) }
     var triggerInput by remember(state.runtime.targetTriggerCount) { mutableStateOf(state.runtime.targetTriggerCount.toString()) }
     val triggerCountValid = triggerInput.isNotEmpty() && triggerInput.all(Char::isDigit) &&
         triggerInput.toLongOrNull()?.let { it > 0 } == true
@@ -225,12 +226,19 @@ private fun TimedScreen(model: MainViewModel) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = group.id == config.selectedGroupId, enabled = editable,
                                 onClick = { selected = null; deleting = null; model.selectGroup(group.id) })
-                            Text("${group.name} · ${group.regions.size} 个区域", style = MaterialTheme.typography.bodyMedium)
+                            Column {
+                                Text("${group.name} · ${group.regions.size} 个区域", style = MaterialTheme.typography.bodyMedium)
+                                Text("结束动作：${group.endAction.title}", style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                     Row {
-                        TextButton(onClick = { groupName = "组 ${config.groups.size + 1}"; groupAction = "add" }, enabled = editable) { Text("新建组") }
-                        TextButton(onClick = { groupName = config.selectedGroup.name; groupAction = "rename" }, enabled = editable) { Text("改组名") }
+                        TextButton(onClick = {
+                            groupName = "组 ${config.groups.size + 1}"; endAction = GroupEndAction.NONE; groupAction = "add"
+                        }, enabled = editable) { Text("新建组") }
+                        TextButton(onClick = {
+                            groupName = config.selectedGroup.name; endAction = config.selectedGroup.endAction; groupAction = "edit"
+                        }, enabled = editable) { Text("编辑组") }
                         TextButton(onClick = model::deleteGroup, enabled = editable && config.groups.size > 1 && config.regions.isEmpty()) { Text("删除空组") }
                     }
                     Text("仅运行和编辑选定组；运行或暂停期间请先停止再切组。", style = MaterialTheme.typography.bodySmall,
@@ -305,10 +313,15 @@ private fun TimedScreen(model: MainViewModel) {
         })
     }
     groupAction?.let { action -> AlertDialog(onDismissRequest = { groupAction = null },
-        title = { Text(if (action == "add") "新建组" else "修改组名") },
-        text = { OutlinedTextField(value = groupName, onValueChange = { groupName = it }, label = { Text("组名") }, singleLine = true) },
+        title = { Text(if (action == "add") "新建组" else "编辑组") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = groupName, onValueChange = { groupName = it }, label = { Text("组名") }, singleLine = true)
+                GroupEndActionPicker(endAction) { endAction = it }
+            }
+        },
         confirmButton = { TextButton(enabled = groupName.isNotBlank(), onClick = {
-            if (action == "add") model.addGroup(groupName) else model.renameGroup(groupName)
+            if (action == "add") model.addGroup(groupName, endAction) else model.editGroup(groupName, endAction)
             groupAction = null
         }) { Text("保存") } }, dismissButton = { TextButton(onClick = { groupAction = null }) { Text("取消") } }) }
     deleting?.let { region -> AlertDialog(onDismissRequest = { deleting = null },
@@ -423,8 +436,8 @@ private fun PermissionsScreen() {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("屏幕共享", fontWeight = FontWeight.SemiBold)
                     Text(if (capture.mode in setOf(ImageMode.RUNNING, ImageMode.PAUSED, ImageMode.PREVIEW))
-                        "OpenCV 屏幕共享会话已开启。" else "当前没有屏幕共享会话。")
-                    Text("从 OpenCV 标签页启动识别、截屏或测试时，系统会单独请求授权。画面只在本机处理。",
+                        "图像识别的屏幕共享会话已开启。" else "当前没有屏幕共享会话。")
+                    Text("从图像识别标签页启动识别、截屏或测试时，系统会单独请求授权。画面只在本机处理。",
                         style = MaterialTheme.typography.bodySmall)
                 }
             }

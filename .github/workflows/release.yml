@@ -56,7 +56,7 @@ jobs:
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           test -x "$sdkmanager"
           "$sdkmanager" --version
-          "$sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
+          "$sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;29.0.14206865' 'cmake;4.1.2'
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Prepare private signing override or fixed shared signing
@@ -80,7 +80,7 @@ jobs:
             echo '::warning::Using the intentionally public fixed shared development key. Install only trusted builds.'
           fi
 
-      - name: Lint and build installable release APK
+      - name: Lint and build per-ABI release APKs
         env:
           ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.signed == 'true' && format('{0}/funnytool-release.jks', runner.temp) || '' }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -110,22 +110,39 @@ jobs:
             exit "$build_exit"
           fi
 
-      - name: Prepare APK and checksums
+      - name: Verify ABI, alignment and signing of every APK
         env:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           PRIVATE_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/FunnyTool-${RELEASE_TAG}-release.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs dist/*.apk | tee dist/SIGNING-CERTIFICATE.txt
+          tools="$ANDROID_HOME/build-tools/35.0.0"
           if [[ "$PRIVATE_SIGNED" != 'true' ]]; then
             expected="$(openssl x509 -in signing/funnytool-shared-cert.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-            actual="$(awk -F': ' '/Signer #1 certificate SHA-256 digest:/ { print tolower($2) }' dist/SIGNING-CERTIFICATE.txt)"
-            test "$actual" = "$expected"
           fi
+          : > dist/SIGNING-CERTIFICATE.txt
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            apk="dist/FunnyTool-${RELEASE_TAG}-${abi}-release.apk"
+            cp "app/build/outputs/apk/release/app-${abi}-release.apk" "$apk"
+            entries="$(unzip -Z1 "$apk")"
+            test "$(awk -F/ '/^lib\/[^/]+\/[^/]+\.so$/ { print $2 }' <<< "$entries" | sort -u)" = "$abi"
+            grep -Fxq "lib/$abi/libfunnytool_matcher.so" <<< "$entries"
+            if grep -qi opencv <<< "$entries"; then
+              echo "Unexpected OpenCV dependency in $apk" >&2
+              exit 1
+            fi
+            "$tools/zipalign" -c -P 16 4 "$apk"
+            signing_info="$("$tools/apksigner" verify --min-sdk-version 26 --verbose --print-certs "$apk")"
+            actual="$(awk -F': ' '/Signer #1 certificate SHA-256 digest:/ { print tolower($2) }' <<< "$signing_info")"
+            test -n "$actual"
+            expected="${expected:-$actual}"
+            test "$actual" = "$expected"
+            printf '=== %s ===\n%s\n\n' "${apk##*/}" "$signing_info" | tee -a dist/SIGNING-CERTIFICATE.txt
+          done
           (cd dist && sha256sum ./*.apk SIGNING-CERTIFICATE.txt > SHA256SUMS.txt)
           # shellcheck disable=SC2016
           printf 'Android 8.0+ · package `jiannlee22.funnytool`\n\n' > dist/NOTES.md
+          printf '每台设备只安装对应架构的一个 APK。多数 ARM 手机选择 arm64-v8a；若不确定，可用 `adb shell getprop ro.product.cpu.abilist` 查询。\n\n' >> dist/NOTES.md
           if [[ "$PRIVATE_SIGNED" == 'true' ]]; then
             printf '使用仓库配置的私有密钥签名，可在签名一致时覆盖升级。\n' >> dist/NOTES.md
           else

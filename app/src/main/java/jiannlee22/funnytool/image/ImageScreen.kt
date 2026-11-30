@@ -79,6 +79,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import jiannlee22.funnytool.ConfigTransferCard
 import jiannlee22.funnytool.FunnyToolApp
+import jiannlee22.funnytool.GroupEndActionPicker
 import jiannlee22.funnytool.MainViewModel
 import jiannlee22.funnytool.configFileActions
 import jiannlee22.funnytool.TapAccessibilityService
@@ -148,7 +149,7 @@ private fun ImageRuntimeCard(localBusy: Boolean, requestCapture: (PendingCapture
             }
             OutlinedButton(onClick = { TapAccessibilityService.instance?.openImageToolbar() },
                 enabled = timed.connected && runtime.mode != ImageMode.PREVIEW,
-                modifier = Modifier.fillMaxWidth()) { Text("打开 OpenCV 悬浮窗") }
+                modifier = Modifier.fillMaxWidth()) { Text("打开图像识别悬浮窗") }
             Text("识别使用系统录屏授权，点击仍依赖无障碍手势；与串行计时独立启动、暂停和停止。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -434,6 +435,7 @@ private fun ImageGroupsCard(config: ImageConfig, editable: Boolean, onSelect: (S
                     Column {
                         Text("${group.name} · ${config.templates.count { it.groupId == group.id }} 个模板")
                         Text(groupCountdownLabel(group), style = MaterialTheme.typography.bodySmall)
+                        Text("结束动作：${group.endAction.title}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -455,6 +457,7 @@ private fun groupCountdownLabel(group: ImageGroup) = if (group.stopAfterMs == 0L
 private fun ImageGroupDialog(group: ImageGroup, isNew: Boolean, onDismiss: () -> Unit, onSave: (ImageGroup) -> Unit) {
     var name by remember(group.id) { mutableStateOf(group.name) }
     var duration by remember(group.id) { mutableStateOf(group.stopAfterMs.toString()) }
+    var endAction by remember(group.id) { mutableStateOf(group.endAction) }
     val durationMs = duration.toLongOrNull()?.takeIf { it >= 0 }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (isNew) "新建图像组" else "编辑图像组") },
         text = {
@@ -462,12 +465,13 @@ private fun ImageGroupDialog(group: ImageGroup, isNew: Boolean, onDismiss: () ->
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("组名") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
                 NumberField("结束倒计时 (ms)", duration, true) { duration = it }
-                Text("0 = 不限时。暂停时冻结，恢复后继续，到期只停止图像识别。",
+                Text("0 = 不限时。暂停时冻结，恢复后继续。到期或单次识别完成后可执行结束动作。",
                     style = MaterialTheme.typography.bodySmall)
+                GroupEndActionPicker(endAction) { endAction = it }
             }
         }, confirmButton = {
             TextButton(enabled = name.trim().length in 1..80 && durationMs != null,
-                onClick = { durationMs?.let { onSave(group.copy(name = name.trim(), stopAfterMs = it)) } }) { Text("保存") }
+                onClick = { durationMs?.let { onSave(group.copy(name = name.trim(), stopAfterMs = it, endAction = endAction)) } }) { Text("保存") }
         }, dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }
 

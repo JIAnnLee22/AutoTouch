@@ -49,7 +49,7 @@ internal fun ImageOverlayToolbar(move: (Float, Float) -> Unit, start: () -> Unit
                 ImageMode.PAUSED -> "已暂停"
                 ImageMode.PREVIEW -> "取样中"
             }
-            Text("OpenCV · $status ${if (collapsed) "▸" else "▾"}",
+            Text("图像识别 · $status ${if (collapsed) "▸" else "▾"}",
                 Modifier.clickable { collapsed = !collapsed }.padding(4.dp), style = MaterialTheme.typography.labelMedium)
             if (!collapsed) {
                 val message = runtime.remainingMs?.let { "剩余 $it ms" } ?: runtime.message
@@ -80,7 +80,7 @@ internal fun ImageOverlayCrop(preview: ImagePreview, message: String?, saving: B
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("框选 OpenCV 模板", style = MaterialTheme.typography.titleMedium)
+                Text("框选图像模板", style = MaterialTheme.typography.titleMedium)
                 CompactToolbarChip("关闭", enabled = !saving, onClick = close)
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -88,7 +88,7 @@ internal fun ImageOverlayCrop(preview: ImagePreview, message: String?, saving: B
                     (preview.bitmap.width.toFloat() / preview.bitmap.height)
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                     message?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-                    CropPanel(preview.bitmap, locked = saving, onUseCrop = save, actionLabel = "保存到当前 OpenCV 组",
+                    CropPanel(preview.bitmap, locked = saving, onUseCrop = save, actionLabel = "保存到当前图像组",
                         numericFields = false, previewModifier = Modifier.widthIn(max = imageWidth))
                 }
             }

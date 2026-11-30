@@ -17,6 +17,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import jiannlee22.funnytool.CONFIG_MAX_BYTES
+import jiannlee22.funnytool.GroupEndAction
 import jiannlee22.funnytool.configInt
 import jiannlee22.funnytool.configLong
 import jiannlee22.funnytool.copyConfigBytesTo
@@ -195,7 +196,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
     }
 
     suspend fun importFrom(uri: Uri) {
-        check(!importing && ImageCaptureService.state.value.mode == ImageMode.IDLE) { "请先停止 OpenCV 识别或截屏" }
+        check(!importing && ImageCaptureService.state.value.mode == ImageMode.IDLE) { "请先停止图像识别或截屏" }
         importing = true
         try {
             withContext(Dispatchers.IO) {
@@ -239,7 +240,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
 
     private suspend fun readArchive(zip: ZipFile, staged: File): ImageConfig {
         val entries = zip.entries().asSequence().take(MAX_IMAGE_TEMPLATES + 3).toList()
-        require(entries.size <= MAX_IMAGE_TEMPLATES + 2) { "OpenCV ZIP 条目过多" }
+        require(entries.size <= MAX_IMAGE_TEMPLATES + 2) { "图像配置 ZIP 条目过多" }
         val files = entries.filterNot { it.name == "templates/" && it.isDirectory }
         val byName = files.associateBy { it.name }
         require(files.size == byName.size && entries.count { it.name == "templates/" } <= 1) { "ZIP 条目重复" }
@@ -251,7 +252,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
             text
         }
         val root = parseConfigJson(raw)
-        require(root.getString("format") == IMAGE_FORMAT) { "请选择 OpenCV 导出的 ZIP" }
+        require(root.getString("format") == IMAGE_FORMAT) { "请选择图像识别导出的 ZIP" }
         val config = decodeRoot(root, importingFile = true)
         val expected = config.templates.associateBy { "templates/${it.id}.png" }
         require(byName.keys == expected.keys + "config.json") { "模板图片缺失，或 ZIP 包含多余文件；请检查文件名和目录" }
@@ -287,10 +288,11 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
     }
 
     private fun encode(config: ImageConfig) = JSONObject().apply {
-        put("version", 2)
+        put("version", 3)
         put("selectedGroupId", config.selectedGroupId)
         put("groups", JSONArray().apply { config.groups.forEach { group -> put(JSONObject().apply {
             put("id", group.id); put("name", group.name); put("stopAfterMs", group.stopAfterMs)
+            put("endAction", group.endAction.name)
         }) } })
         val o = config.options
         put("options", JSONObject().apply {
@@ -317,12 +319,13 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
     private fun decodeRoot(root: JSONObject, importingFile: Boolean = false): ImageConfig {
         fun JSONObject.int(name: String) = if (importingFile) configInt(name) else getInt(name)
         val version = if (root.has("version")) root.int("version") else 1
-        require(version in 1..2) { "不支持的图像配置版本：$version" }
+        require(version in 1..3) { "不支持的图像配置版本：$version" }
         val groups = if (version == 1) ImageConfig().groups else root.getJSONArray("groups").let { array ->
             List(array.length()) { index ->
                 val group = array.getJSONObject(index)
                 ImageGroup(group.getString("id"), group.getString("name"),
-                    if (importingFile) group.configLong("stopAfterMs") else group.getLong("stopAfterMs"))
+                    if (importingFile) group.configLong("stopAfterMs") else group.getLong("stopAfterMs"),
+                    if (version < 3) GroupEndAction.NONE else GroupEndAction.valueOf(group.getString("endAction")))
             }
         }
         val groupIds = groups.map { it.id }.toSet()

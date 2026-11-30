@@ -1,6 +1,7 @@
 package jiannlee22.funnytool.image
 
 import java.util.UUID
+import jiannlee22.funnytool.GroupEndAction
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.random.Random
@@ -106,6 +107,7 @@ internal data class ImageGroup(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "默认组",
     val stopAfterMs: Long = 0,
+    val endAction: GroupEndAction = GroupEndAction.NONE,
 ) {
     init {
         require(name.isNotBlank() && name.length <= 80) { "组名须为 1～80 个字符" }

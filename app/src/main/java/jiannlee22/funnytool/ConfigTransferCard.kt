@@ -39,9 +39,9 @@ internal fun configFileActions(image: Boolean, canImport: Boolean, onTransfer: (
         if (uri != null) onTransfer(uri, false)
     }
     selectedUri?.let { source ->
-        AlertDialog(onDismissRequest = { selectedUri = null }, title = { Text("覆盖现有${if (image) " OpenCV" else "串行计时"}配置？") },
+        AlertDialog(onDismissRequest = { selectedUri = null }, title = { Text("覆盖现有${if (image) "图像识别" else "串行计时"}配置？") },
             text = { Text(if (image) "文件校验通过后将替换所有图像组、参数和模板图片，不影响串行计时。建议先导出备份。"
-                else "文件校验通过后将替换所有串行组和区域，不影响 OpenCV。建议先导出备份。") },
+                else "文件校验通过后将替换所有串行组和区域，不影响图像识别。建议先导出备份。") },
             confirmButton = {
                 TextButton(enabled = canImport, onClick = {
                     selectedUri = null

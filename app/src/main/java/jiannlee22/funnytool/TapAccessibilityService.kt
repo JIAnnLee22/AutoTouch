@@ -158,6 +158,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     private var editingConfig by mutableStateOf<AppConfig?>(null)
     private var editorReturnMode = RunMode.IDLE
     private var roundRegionIds: Set<String> = emptySet()
+    private var runEndAction = GroupEndAction.NONE
     val isBusy get() = saving || inFlight
     private var capturedScreen: ScreenSpace? = null
     private var inFlight = false // Timed gesture only: image gestures never block the timed scheduler.
@@ -240,7 +241,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
 
     fun startRun() {
         if (store.importing) { report("正在导入串行配置，请稍候"); return }
-        if (imageCrop != null) { report("请先关闭 OpenCV 框选"); return }
+        if (imageCrop != null) { report("请先关闭图像框选"); return }
         if (saving) return
         if (state.value.mode == RunMode.EDITING) { report("请先保存或取消悬浮编辑"); return }
         if (inFlight) { report("上次手势尚未结束；若持续不恢复，请关闭后重新开启无障碍服务"); return }
@@ -254,6 +255,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
             capturedScreen = space
             showToolbar(space)
             val resuming = state.value.mode == RunMode.PAUSED && state.value.runGroupId == settings.config.selectedGroupId
+            if (!resuming) runEndAction = settings.config.selectedGroup.endAction
             roundRegionIds = settings.config.regions.filter { it.enabled }.map { it.id }.toSet()
             mutableState.value = state.value.copy(mode = RunMode.RUNNING,
                 message = "${settings.config.selectedGroup.name} 运行中 · 本次 ${state.value.targetTriggerCount} 次组触发",
@@ -294,6 +296,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         }
         capturedScreen = null
         roundRegionIds = emptySet()
+        runEndAction = GroupEndAction.NONE
         mutableState.value = state.value.copy(mode = RunMode.IDLE, message = message,
             completedRegionIds = emptySet(), completedClicksByRegion = emptyMap(), runGroupId = null)
     }
@@ -305,8 +308,27 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         mutableState.value = state.value.copy(mode = RunMode.IDLE, message = message,
             completedRegionIds = emptySet(), completedClicksByRegion = emptyMap(), runGroupId = null)
         roundRegionIds = emptySet()
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        val action = runEndAction
+        runEndAction = GroupEndAction.NONE
+        val result = performEndAction(action)
+        result?.let { report("$message；$it") }
+        Toast.makeText(this, state.value.message, Toast.LENGTH_LONG).show()
         // Keep the final count visible until the user closes or starts another run.
+    }
+
+    /** Returns a status message for a configured action; does not submit a touch gesture. */
+    internal fun performEndAction(action: GroupEndAction): String? {
+        if (action == GroupEndAction.NONE) return null
+        if (!action.supported) return "结束动作「${action.title}」需要 Android 9+"
+        val performed = runCatching {
+            if (instance !== this || !unlocked()) false
+            else when (action) {
+                GroupEndAction.HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
+                GroupEndAction.LOCK_SCREEN -> if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) else false
+                GroupEndAction.NONE -> false
+            }
+        }.getOrDefault(false)
+        return if (performed) "已请求${action.title}" else "结束动作「${action.title}」未执行（系统不可用或屏幕已锁定）"
     }
 
     private fun removeToolbar() {
@@ -319,7 +341,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
 
     fun editRegions() {
         if (store.importing) { report("正在导入串行配置，请稍候"); return }
-        if (imageCrop != null) { report("请先关闭 OpenCV 框选"); return }
+        if (imageCrop != null) { report("请先关闭图像框选"); return }
         if (saving || inFlight) { report("请等待保存或手势完成"); return }
         val settings = store.state.value
         if (!settings.loaded || settings.error != null) { report(settings.error ?: "配置加载中"); return }
@@ -466,7 +488,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         val layout = params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT)
         layout.x = space.leftPx + space.usableWidth / 2
         layout.y = space.topPx + space.usableHeight / 5
-        layout.title = "FunnyTool OpenCV controls"
+        layout.title = "FunnyTool image controls"
         val view = composeWindow().apply {
             visibility = if (imageSampling) View.INVISIBLE else View.VISIBLE
             setContent { FunnyTheme {
@@ -482,7 +504,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         imageToolbarParams = layout
         runCatching { windows.addView(view, layout) }.onFailure {
             closeImageToolbar()
-            ImageCaptureService.report("无法打开 OpenCV 悬浮窗：${it.message}")
+            ImageCaptureService.report("无法打开图像识别悬浮窗：${it.message}")
         }
     }
 
@@ -515,10 +537,10 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         if (images.importing || !stored.ready) { ImageCaptureService.report(stored.error ?: "请等待图像配置加载完成"); return }
         val config = stored.config
         if (purpose == ImagePurpose.RUN && !config.options.background) {
-            ImageCaptureService.report("跨应用启动需在 OpenCV 配置中开启后台运行"); return
+            ImageCaptureService.report("跨应用启动需在图像识别配置中开启后台运行"); return
         }
         if (purpose == ImagePurpose.RUN && config.selectedTemplates.none { it.enabled }) {
-            ImageCaptureService.report("当前 OpenCV 组没有启用模板"); return
+            ImageCaptureService.report("当前图像组没有启用模板"); return
         }
         if (purpose == ImagePurpose.CROP && config.templates.size >= MAX_IMAGE_TEMPLATES) {
             ImageCaptureService.report("模板已达上限，请先删除不用的模板"); return
@@ -544,7 +566,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         val groupId = (application as FunnyToolApp).images.state.value.config.selectedGroupId
         cropMessage = null
         val layout = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-        layout.title = "FunnyTool OpenCV crop"
+        layout.title = "FunnyTool image crop"
         val view = composeWindow().apply {
             setContent { FunnyTheme {
                 ImageOverlayCrop(preview, cropMessage, cropSaving, ::closeImageCrop) { bitmap -> saveImageCrop(groupId, bitmap) }
@@ -573,7 +595,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
                 images.save(ImageTemplate(name = name, groupId = groupId), bitmap)
                 ImageCaptureService.clearPreview()
                 closeImageCrop()
-                ImageCaptureService.report("已保存 $name，可在 OpenCV 页面修改参数")
+                ImageCaptureService.report("已保存 $name，可在图像识别页面修改参数")
             } catch (error: Exception) { cropMessage = "保存失败：${error.message}" }
             finally { cropSaving = false }
         }

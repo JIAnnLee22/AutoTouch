@@ -112,12 +112,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         config.updateSelected { it.copy(regions = it.regions.filterNot { r -> r.id == id }) }
     }
 
-    fun addGroup(name: String) = update { config ->
-        val group = RegionGroup(name = name.trim())
+    fun addGroup(name: String, endAction: GroupEndAction) = update { config ->
+        val group = RegionGroup(name = name.trim(), endAction = endAction)
         config.copy(groups = config.groups + group, selectedGroupId = group.id)
     }
     fun selectGroup(id: String) = update { it.copy(selectedGroupId = id) }
-    fun renameGroup(name: String) = update { it.updateSelected { group -> group.copy(name = name.trim()) } }
+    fun editGroup(name: String, endAction: GroupEndAction) = update {
+        it.updateSelected { group -> group.copy(name = name.trim(), endAction = endAction) }
+    }
     fun deleteGroup() = update { config ->
         require(config.groups.size > 1) { "至少保留一个组" }
         require(config.regions.isEmpty()) { "请先移动或删除组内区域，避免误删配置" }

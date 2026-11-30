@@ -7,13 +7,29 @@ plugins {
 android {
     namespace = "jiannlee22.funnytool"
     compileSdk = 35
+    ndkVersion = "29.0.14206865"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "4.1.2"
+        }
+    }
 
     defaultConfig {
         applicationId = "jiannlee22.funnytool"
         minSdk = 26
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1011").get().toInt()
-        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.0").get()
+        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1012").get().toInt()
+        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.1").get()
+    }
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            isUniversalApk = false
+        }
     }
     val signingValues = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
         .map { System.getenv(it) }
@@ -58,5 +74,4 @@ dependencies {
     implementation("androidx.savedstate:savedstate-ktx:1.3.0")
     implementation("androidx.datastore:datastore-preferences:1.1.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("org.opencv:opencv:4.12.0")
 }

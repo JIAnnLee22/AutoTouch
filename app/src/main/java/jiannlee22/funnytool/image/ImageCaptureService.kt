@@ -18,6 +18,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import jiannlee22.funnytool.FunnyToolApp
+import jiannlee22.funnytool.GroupEndAction
 import jiannlee22.funnytool.MainActivity
 import jiannlee22.funnytool.R
 import jiannlee22.funnytool.TapAccessibilityService
@@ -80,7 +81,7 @@ internal class ImageCaptureService : Service() {
             template: ImageTemplate? = null, options: ImageOptions, groupId: String? = null) {
             if (state.value.mode != ImageMode.IDLE || resultCode != Activity.RESULT_OK) return
             if ((context.applicationContext as FunnyToolApp).images.importing) {
-                report("正在导入 OpenCV 配置，请稍候")
+                report("正在导入图像识别配置，请稍候")
                 return
             }
             request = Request(resultCode, data, purpose, template, options, groupId)
@@ -132,6 +133,7 @@ internal class ImageCaptureService : Service() {
     private var tapJob: Job? = null
     private var countdownJob: Job? = null
     private var countdownBudgetMs: Long? = null
+    private var runEndAction = GroupEndAction.NONE
     private var countdownStartedAt: Long? = null
     private var tasks: ImageTasks? = null
     private var finishing = false
@@ -188,7 +190,7 @@ internal class ImageCaptureService : Service() {
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) { end("图像功能异常：${failure.message}", error = true) }
-                catch (_: LinkageError) { end("OpenCV 动态库加载失败", error = true) }
+                catch (_: LinkageError) { end("图像匹配动态库加载失败，请检查安装包架构", error = true) }
                 catch (_: OutOfMemoryError) { end("图像处理内存不足，已停止", error = true) }
             }
         } catch (error: Exception) { end("屏幕授权或前台服务启动失败：${error.message}", error = true) }
@@ -265,6 +267,7 @@ internal class ImageCaptureService : Service() {
             val queue = ImageTasks(loaded, ::log)
             tasks = queue
             val runningGroup = checkNotNull(group)
+            runEndAction = runningGroup.endAction
             countdownBudgetMs = runningGroup.stopAfterMs.takeIf { it > 0 }
             mutableState.value = state.value.copy(mode = ImageMode.RUNNING, enabled = loaded.size,
                 groupName = runningGroup.name, remainingMs = countdownBudgetMs,
@@ -324,11 +327,14 @@ internal class ImageCaptureService : Service() {
                         error("无法继续读取屏幕画面")
                     }
                 }
-                if (firstPass?.isEmpty() == true && queue.count == 0 && queue.active == null) { end("单次识别已完成"); break }
+                if (state.value.mode == ImageMode.RUNNING && firstPass?.isEmpty() == true && queue.count == 0 && queue.active == null) {
+                    finishRun("单次识别已完成")
+                    break
+                }
                 delay(25)
             }
         } finally {
-            // Cancellation must finish any native call before disposing its Mats.
+            // withContext waits for a running native call before the cached pixels are freed.
             resource?.close()
         }
     }
@@ -394,7 +400,7 @@ internal class ImageCaptureService : Service() {
 
     private fun expireCountdown(): Boolean {
         if (state.value.mode != ImageMode.RUNNING || remainingCountdown() != 0L) return false
-        end("${state.value.groupName} · 结束倒计时已到，已停止图像识别", countdownExpired = true)
+        finishRun("${state.value.groupName} · 结束倒计时已到，已停止图像识别", countdownExpired = true)
         return true
     }
 
@@ -442,6 +448,17 @@ internal class ImageCaptureService : Service() {
             mutableState.value = state.value.copy(logs = logs.dropWhile { it.at < System.currentTimeMillis() - EXPIRE_LOG_MS })
         }
     }
+    private fun finishRun(message: String, countdownExpired: Boolean = false) {
+        if (finishing) return
+        val action = runEndAction
+        end(message, countdownExpired = countdownExpired)
+        if (action != GroupEndAction.NONE) {
+            val result = TapAccessibilityService.instance?.performEndAction(action) ?: "无障碍服务未连接，未执行结束动作"
+            log(result)
+            report("$message；$result")
+        }
+    }
+
     private fun end(message: String, error: Boolean = false, countdownExpired: Boolean = false) {
         if (finishing) return
         finishing = true
@@ -456,6 +473,7 @@ internal class ImageCaptureService : Service() {
         countdownJob?.cancel()
         countdownStartedAt = null
         countdownBudgetMs = null
+        runEndAction = GroupEndAction.NONE
         if (error) issue(message) else log(message)
         mutableState.value = state.value.copy(mode = ImageMode.IDLE, pending = 0,
             remainingMs = if (countdownExpired) 0 else null, message = message)

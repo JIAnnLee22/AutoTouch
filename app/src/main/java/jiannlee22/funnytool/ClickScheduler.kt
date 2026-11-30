@@ -21,7 +21,11 @@ class ClickScheduler(
     private data class Event(val region: ClickRegion, val dueMs: Long, val sequence: Long)
     private var job: Job? = null
 
-    fun stop() { job?.cancel(); job = null }
+    // Main-thread read by the shared gesture endpoint; null is treated conservatively while running.
+    internal var nextDueMs: Long? = null
+        private set
+
+    fun stop() { job?.cancel(); job = null; nextDueMs = null }
 
     fun start(config: AppConfig) {
         stop()
@@ -53,9 +57,11 @@ class ClickScheduler(
                     while (queue.isNotEmpty() && progress().completed == triggerIndex) {
                         coroutineContext.ensureActive()
                         val next = queue.peek()!!
+                        nextDueMs = next.dueMs
                         val waitMs = next.dueMs - SystemClock.elapsedRealtime()
                         if (waitMs > 0) { delay(minOf(waitMs, 1000)); continue }
                         queue.remove()
+                        nextDueMs = null
                         check(tap(next.region)) { "${next.region.name} 手势未完成，请检查解锁状态、屏幕边界与工具条遮挡" }
                         coroutineContext.ensureActive()
                         if (progress().completed != triggerIndex) break
@@ -63,6 +69,7 @@ class ClickScheduler(
                         if (next.region.id in progress().completedRegionIds) {
                             active.filter { it.sourceRegionId == next.region.id }.forEach { enqueue(it, completedAtMs) }
                         } else enqueue(next.region, completedAtMs)
+                        nextDueMs = queue.peek()?.dueMs
                         delay(1)
                     }
                     check(progress().completed > triggerIndex) { "当前组没有可执行任务，请检查依赖配置" }

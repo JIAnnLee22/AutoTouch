@@ -164,6 +164,9 @@ fun OverlayToolbar(
                         }
                     }
                 }
+                if (runtime.mode == RunMode.EDITING) {
+                    CompactToolbarChip("＋ 新增节点", enabled = service.canAddEditorRegion(), onClick = service::addEditorRegion)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (runtime.mode == RunMode.EDITING) {
                         CompactToolbarChip("保存", primary = true, onClick = service::saveEditor)
@@ -189,7 +192,7 @@ fun OverlayToolbar(
 }
 
 @Composable
-private fun CompactToolbarChip(
+internal fun CompactToolbarChip(
     label: String,
     primary: Boolean = false,
     enabled: Boolean = true,
@@ -234,6 +237,12 @@ fun RegionEditor(config: AppConfig, onChange: (AppConfig) -> Unit) {
         mutableStateOf(config.regions.firstOrNull { it.enabled }?.id ?: config.regions.firstOrNull()?.id)
     }
     var stemSides by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    val nodeIds = config.regions.map { it.id }
+    var previousIds by remember { mutableStateOf(nodeIds) }
+    androidx.compose.runtime.LaunchedEffect(nodeIds) {
+        nodeIds.lastOrNull { it !in previousIds }?.let { selectedId = it }
+        previousIds = nodeIds
+    }
     val activeRegion = config.regions.firstOrNull { it.id == selectedId }
         ?: config.regions.firstOrNull { it.enabled }
         ?: config.regions.firstOrNull()

@@ -13,12 +13,16 @@ import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.Bitmap
+import android.view.View
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.Display
 import android.view.Gravity
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -37,6 +41,18 @@ import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import jiannlee22.funnytool.image.CaptureGeometry
+import jiannlee22.funnytool.image.ImageCaptureService
+import jiannlee22.funnytool.image.ImageMatch
+import jiannlee22.funnytool.image.ImageMode
+import jiannlee22.funnytool.image.ImagePurpose
+import jiannlee22.funnytool.image.ImageOverlayConsentActivity
+import jiannlee22.funnytool.image.ImageOverlayToolbar
+import jiannlee22.funnytool.image.ImageOverlayCrop
+import jiannlee22.funnytool.image.MAX_IMAGE_TEMPLATES
+import jiannlee22.funnytool.image.ImageTapResult
+import jiannlee22.funnytool.image.ImageTemplate
+import jiannlee22.funnytool.image.PixelBox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,6 +63,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 @Suppress("DEPRECATION")
@@ -131,12 +148,21 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     private val displays by lazy { getSystemService(DisplayManager::class.java) }
     private var toolbar: ComposeView? = null
     private var editor: ComposeView? = null
+    private var imageToolbar: ComposeView? = null
+    private var imageToolbarParams: WindowManager.LayoutParams? = null
+    private var imageCrop: ComposeView? = null
+    private var imageSampling = false
+    private var cropSaving by mutableStateOf(false)
+    private var cropMessage by mutableStateOf<String?>(null)
+    val hasImageToolbar get() = imageToolbar != null
     private var editingConfig by mutableStateOf<AppConfig?>(null)
     private var editorReturnMode = RunMode.IDLE
     private var roundRegionIds: Set<String> = emptySet()
     val isBusy get() = saving || inFlight
     private var capturedScreen: ScreenSpace? = null
-    private var inFlight = false
+    private var inFlight = false // Timed gesture only: image gestures never block the timed scheduler.
+    private var imageInFlight = false
+    private var imagePreempted = false
     private var connectionGeneration = 0L
     private var saving = false
     private var receiverRegistered = false
@@ -150,13 +176,22 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     )
 
     private val screenReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) { stop("屏幕已关闭，已停止") }
+        override fun onReceive(context: Context?, intent: Intent?) {
+            stop("屏幕已关闭，已停止")
+            ImageCaptureService.screenOff()
+            closeImageToolbar()
+        }
     }
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
-        override fun onDisplayRemoved(displayId: Int) { stop("显示设备已变化，已停止") }
+        override fun onDisplayRemoved(displayId: Int) {
+            // MediaProjection owns a separate virtual display; removing it cannot stop timed clicks.
+            if (displayId == Display.DEFAULT_DISPLAY) stop("显示设备已变化，已停止")
+        }
         override fun onDisplayChanged(displayId: Int) {
-            if (capturedScreen != null && capturedScreen != screenSpace()) stop("屏幕边界已变化，请重新编辑区域")
+            if (displayId == Display.DEFAULT_DISPLAY && capturedScreen != null && capturedScreen != screenSpace()) {
+                stop("屏幕边界已变化，请重新编辑区域")
+            }
         }
     }
 
@@ -173,6 +208,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         stop(clearToolbarPref = false)
         connectionGeneration++
         inFlight = false
+        imageInFlight = false
         instance = this
         registry.currentState = Lifecycle.State.RESUMED
         if (!receiverRegistered) {
@@ -203,6 +239,8 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     }
 
     fun startRun() {
+        if (store.importing) { report("正在导入串行配置，请稍候"); return }
+        if (imageCrop != null) { report("请先关闭 OpenCV 框选"); return }
         if (saving) return
         if (state.value.mode == RunMode.EDITING) { report("请先保存或取消悬浮编辑"); return }
         if (inFlight) { report("上次手势尚未结束；若持续不恢复，请关闭后重新开启无障碍服务"); return }
@@ -280,10 +318,11 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     private fun report(message: String) { mutableState.value = state.value.copy(message = message) }
 
     fun editRegions() {
+        if (store.importing) { report("正在导入串行配置，请稍候"); return }
+        if (imageCrop != null) { report("请先关闭 OpenCV 框选"); return }
         if (saving || inFlight) { report("请等待保存或手势完成"); return }
         val settings = store.state.value
         if (!settings.loaded || settings.error != null) { report(settings.error ?: "配置加载中"); return }
-        if (settings.config.regions.isEmpty()) { report("请先在当前组添加区域"); return }
         if (state.value.mode == RunMode.RUNNING) pause()
         editorReturnMode = if (state.value.mode == RunMode.PAUSED) RunMode.PAUSED else RunMode.IDLE
         scheduler.stop()
@@ -310,6 +349,22 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
             showToolbar(space, forceExpanded = true)
         } catch (e: Exception) { stop("悬浮编辑无法打开：${e.message}") }
     }
+
+    fun addEditorRegion() {
+        val config = editingConfig ?: return
+        val space = config.screen ?: return
+        if (saving) return
+        if (!canAddEditorRegion()) { report("请先结束本轮任务，再新增节点"); return }
+        if (space != screenSpace()) { stop("屏幕已变化，请重新打开悬浮编辑"); return }
+        val used = config.regions.mapTo(mutableSetOf()) { it.name }
+        val name = generateSequence(config.regions.size + 1) { it + 1 }.map { "区域 $it" }.first { it !in used }
+        val region = ClickRegion(name = name, centerX = space.leftPx + space.usableWidth / 2f,
+            centerY = space.topPx + space.usableHeight / 2f).fitted(space)
+        editingConfig = config.updateSelected { it.copy(regions = it.regions + region) }
+        report("已新增 $name，调整位置后保存")
+    }
+
+    fun canAddEditorRegion(): Boolean = state.value.mode == RunMode.EDITING && editorReturnMode == RunMode.IDLE
 
     fun saveEditor() {
         val config = editingConfig ?: return
@@ -404,6 +459,145 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         runCatching { windows.updateViewLayout(view, layout) }.onFailure { stop("工具条不可用，已停止") }
     }
 
+    fun openImageToolbar() {
+        if (imageToolbar != null || !unlocked()) return
+        val space = screenSpace()
+        if (!space.valid()) return
+        val layout = params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT)
+        layout.x = space.leftPx + space.usableWidth / 2
+        layout.y = space.topPx + space.usableHeight / 5
+        layout.title = "FunnyTool OpenCV controls"
+        val view = composeWindow().apply {
+            visibility = if (imageSampling) View.INVISIBLE else View.VISIBLE
+            setContent { FunnyTheme {
+                ImageOverlayToolbar(::moveImageToolbar, { requestOverlayCapture(ImagePurpose.RUN) },
+                    { requestOverlayCapture(ImagePurpose.CROP) }, ::openImageCrop, {
+                        ImageCaptureService.stop()
+                        closeImageToolbar()
+                    })
+            } }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> moveImageToolbar(0f, 0f) }
+        }
+        imageToolbar = view
+        imageToolbarParams = layout
+        runCatching { windows.addView(view, layout) }.onFailure {
+            closeImageToolbar()
+            ImageCaptureService.report("无法打开 OpenCV 悬浮窗：${it.message}")
+        }
+    }
+
+    private fun moveImageToolbar(dx: Float, dy: Float) {
+        val view = imageToolbar ?: return
+        val layout = imageToolbarParams ?: return
+        val space = screenSpace()
+        if (!space.valid()) return
+        val x = (layout.x + dx.toInt()).coerceIn(space.leftPx, maxOf(space.leftPx, space.rightPx - view.width))
+        val y = (layout.y + dy.toInt()).coerceIn(space.topPx, maxOf(space.topPx, space.bottomPx - view.height))
+        if (layout.x == x && layout.y == y) return
+        layout.x = x
+        layout.y = y
+        runCatching { windows.updateViewLayout(view, layout) }.onFailure { closeImageToolbar() }
+    }
+
+    internal fun setImageToolbarSampling(sampling: Boolean) {
+        imageSampling = sampling
+        updateImageToolbarVisibility()
+    }
+
+    private fun updateImageToolbarVisibility() {
+        imageToolbar?.visibility = if (imageSampling || imageCrop != null) View.INVISIBLE else View.VISIBLE
+    }
+
+    private fun requestOverlayCapture(purpose: ImagePurpose) {
+        if (ImageCaptureService.state.value.mode != ImageMode.IDLE || imageCrop != null) return
+        val images = (application as FunnyToolApp).images
+        val stored = images.state.value
+        if (images.importing || !stored.ready) { ImageCaptureService.report(stored.error ?: "请等待图像配置加载完成"); return }
+        val config = stored.config
+        if (purpose == ImagePurpose.RUN && !config.options.background) {
+            ImageCaptureService.report("跨应用启动需在 OpenCV 配置中开启后台运行"); return
+        }
+        if (purpose == ImagePurpose.RUN && config.selectedTemplates.none { it.enabled }) {
+            ImageCaptureService.report("当前 OpenCV 组没有启用模板"); return
+        }
+        if (purpose == ImagePurpose.CROP && config.templates.size >= MAX_IMAGE_TEMPLATES) {
+            ImageCaptureService.report("模板已达上限，请先删除不用的模板"); return
+        }
+        if (purpose == ImagePurpose.CROP && state.value.mode == RunMode.EDITING) {
+            ImageCaptureService.report("请先结束串行悬浮编辑"); return
+        }
+        ImageCaptureService.clearPreview()
+        val intent = Intent(this, ImageOverlayConsentActivity::class.java)
+            .setAction(if (purpose == ImagePurpose.RUN) "opencv_run" else "opencv_crop")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }.onFailure {
+            ImageCaptureService.report("无法打开屏幕共享授权：${it.message}")
+        }
+    }
+
+    private fun openImageCrop() {
+        if (imageCrop != null || ImageCaptureService.state.value.mode != ImageMode.IDLE) return
+        val preview = ImageCaptureService.state.value.preview?.takeIf { it.purpose == ImagePurpose.CROP } ?: return
+        if (state.value.mode in listOf(RunMode.EDITING, RunMode.RUNNING) || inFlight || imageInFlight) {
+            ImageCaptureService.report("请先暂停串行任务或退出悬浮编辑，再框选模板"); return
+        }
+        val groupId = (application as FunnyToolApp).images.state.value.config.selectedGroupId
+        cropMessage = null
+        val layout = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+        layout.title = "FunnyTool OpenCV crop"
+        val view = composeWindow().apply {
+            setContent { FunnyTheme {
+                ImageOverlayCrop(preview, cropMessage, cropSaving, ::closeImageCrop) { bitmap -> saveImageCrop(groupId, bitmap) }
+            } }
+        }
+        imageCrop = view
+        updateImageToolbarVisibility()
+        runCatching { windows.addView(view, layout) }.onFailure {
+            closeImageCrop()
+            ImageCaptureService.report("无法打开框选窗口：${it.message}")
+        }
+    }
+
+    private fun saveImageCrop(groupId: String, bitmap: Bitmap) {
+        if (cropSaving || imageCrop == null) return
+        val images = (application as FunnyToolApp).images
+        val config = images.state.value.config
+        if (images.importing || !images.state.value.ready || config.selectedGroupId != groupId) {
+            cropMessage = "图像组已变化，请重新打开框选"; return
+        }
+        val used = config.selectedTemplates.mapTo(mutableSetOf()) { it.name }
+        val name = generateSequence(1) { it + 1 }.map { "模板 $it" }.first { it !in used }
+        cropSaving = true
+        scope.launch {
+            try {
+                images.save(ImageTemplate(name = name, groupId = groupId), bitmap)
+                ImageCaptureService.clearPreview()
+                closeImageCrop()
+                ImageCaptureService.report("已保存 $name，可在 OpenCV 页面修改参数")
+            } catch (error: Exception) { cropMessage = "保存失败：${error.message}" }
+            finally { cropSaving = false }
+        }
+    }
+
+    private fun closeImageCrop() {
+        imageCrop?.let { runCatching { windows.removeViewImmediate(it) } }
+        imageCrop = null
+        updateImageToolbarVisibility()
+    }
+
+    internal fun closeImageToolbar() {
+        closeImageCrop()
+        imageToolbar?.let { runCatching { windows.removeViewImmediate(it) } }
+        imageToolbar = null
+        imageToolbarParams = null
+    }
+
+    private fun overlayBounds(view: View?): Rect? {
+        if (view == null || !view.isShown || view.width <= 0 || view.height <= 0) return null
+        val location = IntArray(2).also(view::getLocationOnScreen)
+        return Rect(location[0] - 12, location[1] - 12, location[0] + view.width + 12, location[1] + view.height + 12)
+    }
+
     private fun unlocked(): Boolean = getSystemService(PowerManager::class.java).isInteractive &&
         !getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
@@ -435,10 +629,9 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         }
         if (!view.isShown || view.width == 0 || view.height == 0 ||
             state.value.mode != RunMode.RUNNING || !unlocked() || capturedScreen != screenSpace()) return false
-        val location = IntArray(2).also(view::getLocationOnScreen)
-        val blocked = Rect(location[0] - 12, location[1] - 12, location[0] + view.width + 12, location[1] + view.height + 12)
+        val blocked = listOfNotNull(overlayBounds(view), overlayBounds(imageToolbar))
         val point = (1..128).asSequence().map { region.randomPoint() }
-            .firstOrNull { !blocked.contains(it.first.toInt(), it.second.toInt()) } ?: return false
+            .firstOrNull { (x, y) -> blocked.none { it.contains(x.toInt(), y.toInt()) } } ?: return false
         val path = Path().apply { moveTo(point.first, point.second) }
         val pressDurationMs = region.samplePressDurationMs()
         val gesture = GestureDescription.Builder().addStroke(
@@ -465,6 +658,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
                     override fun onCancelled(gestureDescription: GestureDescription?) { finish(false) }
                 }
                 try {
+                    if (imageInFlight) imagePreempted = true
                     if (!dispatchGesture(gesture, callback, null)) finish(false)
                 } catch (e: Exception) {
                     finish(false)
@@ -473,22 +667,74 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         }
     }
 
+    internal suspend fun tapImage(template: ImageTemplate, match: ImageMatch, geometry: CaptureGeometry,
+        duration: Int, canSubmit: () -> Boolean, onSubmit: (Float, Float) -> Unit): ImageTapResult {
+        if (instance !== this || !unlocked() || CaptureGeometry.read(this) != geometry) return ImageTapResult.INVALID
+        val remaining = scheduler.nextDueMs?.let { it - SystemClock.elapsedRealtime() } ?: 0L
+        if (imageInFlight || inFlight || imageCrop != null || state.value.mode == RunMode.EDITING ||
+            (state.value.mode == RunMode.RUNNING && remaining <= duration + 40L)) return ImageTapResult.BUSY
+        val space = screenSpace()
+        if (!space.valid() || space.widthPx != geometry.width || space.heightPx != geometry.height) return ImageTapResult.INVALID
+        val safe = PixelBox(space.leftPx, space.topPx, space.rightPx, space.bottomPx)
+        val blocked = listOfNotNull(overlayBounds(toolbar), overlayBounds(imageToolbar))
+        val point = (1..24).asSequence().mapNotNull { template.point(match.box, safe) }
+            .firstOrNull { (x, y) -> blocked.none { it.contains(x.toInt(), y.toInt()) } } ?: return ImageTapResult.INVALID
+        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(
+            Path().apply { moveTo(point.first, point.second) }, 0, duration.toLong(),
+        )).build()
+        // Dispatched on the same main thread as timed gestures. The latter never wait for these callbacks.
+        val generation = connectionGeneration
+        return withTimeoutOrNull(duration + 5000L) {
+            if (!canSubmit()) return@withTimeoutOrNull ImageTapResult.BUSY
+            suspendCancellableCoroutine { continuation ->
+                imageInFlight = true
+                imagePreempted = false
+                var finished = false
+                fun finish(result: ImageTapResult) {
+                    if (finished || generation != connectionGeneration) return
+                    finished = true
+                    imageInFlight = false
+                    if (continuation.isActive) continuation.resume(result)
+                }
+                val accepted = try {
+                    dispatchGesture(gesture, object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) { finish(ImageTapResult.COMPLETED) }
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            finish(if (imagePreempted) ImageTapResult.PREEMPTED else ImageTapResult.FAILED)
+                        }
+                    }, null)
+                } catch (_: Exception) { false }
+                if (accepted) onSubmit(point.first, point.second) else finish(ImageTapResult.FAILED)
+            }
+        } ?: ImageTapResult.TIMEOUT
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
-    override fun onInterrupt() { stop("无障碍服务中断，已停止") }
+    override fun onInterrupt() {
+        stop("无障碍服务中断，已停止")
+        ImageCaptureService.accessibilityLost()
+    }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         stop("屏幕配置变化，已停止；请重新确认区域")
+        closeImageCrop()
+        moveImageToolbar(0f, 0f)
     }
     override fun onUnbind(intent: Intent?): Boolean {
         stop("无障碍服务已断开")
+        closeImageToolbar()
         connectionGeneration++
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            ImageCaptureService.accessibilityLost()
+        }
         mutableState.value = RuntimeState(message = "服务已断开，请检查系统无障碍开关或后台限制")
         return super.onUnbind(intent)
     }
     override fun onDestroy() {
         connectionGeneration++
         stop("服务已关闭", clearToolbarPref = false)
+        closeImageToolbar()
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
             receiverRegistered = false
@@ -501,6 +747,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         scope.cancel()
         if (instance === this) {
             instance = null
+            ImageCaptureService.accessibilityLost()
             mutableState.value = RuntimeState(message = "服务已关闭")
         }
         super.onDestroy()

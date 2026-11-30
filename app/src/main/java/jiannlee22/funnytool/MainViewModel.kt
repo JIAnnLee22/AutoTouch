@@ -1,9 +1,12 @@
 package jiannlee22.funnytool
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -30,14 +33,44 @@ data class UiState(
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val store = (application as FunnyToolApp).store
+    private val app = application as FunnyToolApp
+    private val store = app.store
+    private val timedTransferState = MutableStateFlow(ConfigTransferState())
+    private val imageTransferState = MutableStateFlow(ConfigTransferState())
+    internal val timedTransfer = timedTransferState.asStateFlow()
+    internal val imageTransfer = imageTransferState.asStateFlow()
     private val error = MutableStateFlow<String?>(null)
     private val saving = MutableStateFlow(false)
     val state = combine(store.state, TapAccessibilityService.state, error, saving, ::UiState)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState())
 
+    internal fun transferConfig(uri: Uri, image: Boolean, importing: Boolean) {
+        val transfer = if (image) imageTransferState else timedTransferState
+        if (transfer.value.busy) return
+        if (!image && saving.value) {
+            transfer.value = ConfigTransferState(message = "请等待串行配置保存完成")
+            return
+        }
+        transfer.value = ConfigTransferState(busy = true)
+        viewModelScope.launch {
+            try {
+                if (image) {
+                    if (importing) app.images.importFrom(uri) else app.images.exportTo(uri)
+                } else {
+                    if (importing) store.importFrom(uri) else store.exportTo(uri)
+                }
+                transfer.value = ConfigTransferState(message = if (importing) "配置已导入，未启动任务" else "配置已导出")
+            } catch (cancelled: CancellationException) {
+                transfer.value = ConfigTransferState()
+                throw cancelled
+            } catch (error: Exception) {
+                transfer.value = ConfigTransferState(message = "${if (importing) "导入" else "导出"}失败：${error.message ?: "无法处理文件"}", failed = true)
+            }
+        }
+    }
+
     private fun update(transform: (AppConfig) -> AppConfig) {
-        if (TapAccessibilityService.state.value.mode != RunMode.IDLE || saving.value ||
+        if (TapAccessibilityService.state.value.mode != RunMode.IDLE || saving.value || timedTransferState.value.busy ||
             TapAccessibilityService.instance?.isBusy == true) return
         saving.value = true
         viewModelScope.launch {

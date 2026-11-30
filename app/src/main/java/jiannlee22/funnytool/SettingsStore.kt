@@ -2,6 +2,7 @@ package jiannlee22.funnytool
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -9,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -17,10 +19,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private val Context.settingsDataStore by preferencesDataStore("regions")
+private const val TIMED_REGION_IMPORT_LIMIT = 1024
 
 class FunnyToolApp : Application() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val store by lazy { SettingsStore(this, scope) }
+    internal val images by lazy { jiannlee22.funnytool.image.ImageStore(this, scope) }
 }
 
 data class StoredSettings(
@@ -29,7 +33,10 @@ data class StoredSettings(
     val error: String? = null,
 )
 
-class SettingsStore(context: Context, scope: CoroutineScope) {
+class SettingsStore(private val context: Context, scope: CoroutineScope) {
+    // All callers that acquire this gate and the service's start/edit callbacks run on Main.
+    internal var importing = false
+        private set
     private val dataStore = context.settingsDataStore
     // This key is deliberately stable across schema versions.
     private val key = stringPreferencesKey("config_json_v1")
@@ -49,6 +56,29 @@ class SettingsStore(context: Context, scope: CoroutineScope) {
         }
         val config = decode(committed[key])
         state.first { it.loaded && it.config == config }
+    }
+
+    internal suspend fun exportTo(uri: Uri) = withContext(Dispatchers.IO) {
+        val snapshot = decode(dataStore.data.first()[key])
+        val bytes = (JSONObject(encode(snapshot)).put("format", "funnytool-timed").toString(2) + "\n").toByteArray()
+        require(bytes.size <= CONFIG_MAX_BYTES && snapshot.groups.all { it.regions.size <= TIMED_REGION_IMPORT_LIMIT }) { "串行计时配置过大" }
+        context.contentResolver.openConfigOutput(uri).use { it.write(bytes) }
+    }
+
+    internal suspend fun importFrom(uri: Uri) {
+        check(!importing && TapAccessibilityService.state.value.mode == RunMode.IDLE &&
+            TapAccessibilityService.instance?.isBusy != true) { "请先停止串行计时并等待手势结束" }
+        importing = true
+        try {
+            val imported = withContext(Dispatchers.IO) {
+                val root = parseConfigJson(context.contentResolver.openConfigInput(uri).use { it.readConfigJson() })
+                require(root.getString("format") == "funnytool-timed") { "请选择串行计时导出的 JSON" }
+                decodeRoot(root, importingFile = true)
+            }
+            dataStore.edit { it[key] = encode(imported) }
+            state.first { it.loaded && it.config == imported }
+            TapAccessibilityService.resetProgress()
+        } finally { importing = false }
     }
 
     private fun encode(config: AppConfig): String = JSONObject().apply {
@@ -81,25 +111,29 @@ class SettingsStore(context: Context, scope: CoroutineScope) {
         })
     }.toString()
 
-    private fun decodeGroup(root: JSONObject, version: Int): RegionGroup {
+    private fun decodeGroup(root: JSONObject, version: Int, importingFile: Boolean): RegionGroup {
+        fun JSONObject.number(name: String): Long = if (importingFile) configLong(name) else getLong(name)
         val screen = root.optJSONArray("screen")?.let {
-            ScreenSpace(it.getInt(0), it.getInt(1), it.getInt(2), it.getInt(3), it.getInt(4), it.getInt(5))
+            fun n(i: Int): Int = if (importingFile) it.configInt(i) else it.getInt(i)
+            if (importingFile) require(it.length() == 6) { "屏幕范围须包含 6 个整数" }
+            ScreenSpace(n(0), n(1), n(2), n(3), n(4), n(5))
         }
         val array = root.getJSONArray("regions")
+        if (importingFile) require(array.length() <= TIMED_REGION_IMPORT_LIMIT) { "单组最多可导入 1024 个区域" }
         val regions = List(array.length()) { index ->
             val r = array.getJSONObject(index)
             ClickRegion(
                 id = r.getString("id"), name = r.getString("name"),
                 centerX = r.getDouble("centerX").toFloat(), centerY = r.getDouble("centerY").toFloat(),
                 radiusPx = r.getDouble("radiusPx").toFloat(), enabled = r.getBoolean("enabled"),
-                timing = TimingRule(r.getLong("baseDelayMs"), r.getLong("randomDelayMinMs"), r.getLong("randomDelayMaxMs")),
+                timing = TimingRule(r.number("baseDelayMs"), r.number("randomDelayMinMs"), r.number("randomDelayMaxMs")),
                 sourceRegionId = if (r.has("sourceRegionId")) r.getString("sourceRegionId") else null,
                 repeatPolicy = RepeatPolicy.valueOf(r.getString("repeatPolicy")),
-                pressDurationMinMs = r.getLong(if (version == 1) "pressDurationMs" else "pressDurationMinMs"),
-                pressDurationMaxMs = r.getLong(if (version == 1) "pressDurationMs" else "pressDurationMaxMs"),
-                clicksPerTrigger = if (version < 4) 1 else r.getLong("clicksPerTrigger"),
-                clickIntervalMinMs = if (version < 4) 100 else r.getLong("clickIntervalMinMs"),
-                clickIntervalMaxMs = if (version < 4) 100 else r.getLong("clickIntervalMaxMs"),
+                pressDurationMinMs = r.number(if (version == 1) "pressDurationMs" else "pressDurationMinMs"),
+                pressDurationMaxMs = r.number(if (version == 1) "pressDurationMs" else "pressDurationMaxMs"),
+                clicksPerTrigger = if (version < 4) 1 else r.number("clicksPerTrigger"),
+                clickIntervalMinMs = if (version < 4) 100 else r.number("clickIntervalMinMs"),
+                clickIntervalMaxMs = if (version < 4) 100 else r.number("clickIntervalMaxMs"),
             )
         }
         return RegionGroup(
@@ -111,12 +145,15 @@ class SettingsStore(context: Context, scope: CoroutineScope) {
 
     private fun decode(raw: String?): AppConfig {
         if (raw == null) return AppConfig()
-        val root = JSONObject(raw)
-        val version = root.getInt("version")
+        return decodeRoot(JSONObject(raw))
+    }
+
+    private fun decodeRoot(root: JSONObject, importingFile: Boolean = false): AppConfig {
+        val version = if (importingFile) root.configInt("version") else root.getInt("version")
         require(version in 1..4) { "不支持的配置版本" }
-        val config = if (version < 3) AppConfig(groups = listOf(decodeGroup(root, version))) else {
+        val config = if (version < 3) AppConfig(groups = listOf(decodeGroup(root, version, importingFile))) else {
             val groups = root.getJSONArray("groups")
-            AppConfig(List(groups.length()) { decodeGroup(groups.getJSONObject(it), version) }, root.getString("selectedGroupId"))
+            AppConfig(List(groups.length()) { decodeGroup(groups.getJSONObject(it), version, importingFile) }, root.getString("selectedGroupId"))
         }
         return config.also { require(it.error() == null) { it.error().orEmpty() } }
     }

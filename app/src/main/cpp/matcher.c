@@ -1,6 +1,10 @@
+#define _GNU_SOURCE
 #include <android/bitmap.h>
 #include <jni.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -12,6 +16,9 @@
 #define SAMPLES (GRID * GRID + 2 * CHANNELS)
 #define SHORTLIST 4
 #define EXACT_WORK 24000000
+#define TILES (GRID * GRID)
+#define MAX_WORKERS 3
+#define SAMPLES_PER_WORKER 12000000
 #define MAX_PIXELS (32u * 1024 * 1024)
 
 typedef struct {
@@ -169,6 +176,12 @@ static inline double score(const Stats *s, const Stats *t, int c, double inv_n, 
     return covariance < 0 ? -sqrt(square) : sqrt(square);
 }
 
+static void keep_peak(Peak *best, Peak next) {
+    if (next.score > best->score ||
+        (next.score == best->score && (next.y < best->y || (next.y == best->y && next.x < best->x))))
+        *best = next;
+}
+
 static bool verify(const Image *src, const Image *target, int x, int y, const Stats *stats,
                    double inv_n, double variance, bool flat, int64_t deadline, Peak *peak) {
     Stats s = {0};
@@ -178,14 +191,101 @@ static bool verify(const Image *src, const Image *target, int x, int y, const St
         for (int i = 0; i < target->w; ++i, p += src->c, q += src->c) measure(&s, p, q, src->c);
     }
     double value = score(&s, stats, src->c, inv_n, variance, flat, false);
-    if (value > peak->score || (value == peak->score && (y < peak->y || (y == peak->y && x < peak->x))))
-        *peak = (Peak) {x, y, value};
+    keep_peak(peak, (Peak) {x, y, value});
     return true;
 }
 
 static void add_sample(Point *samples, int *n, Point p) {
     for (int i = 0; i < *n; ++i) if (samples[i].x == p.x && samples[i].y == p.y) return;
     samples[(*n)++] = p;
+}
+
+typedef struct {
+    const Image *src, *target;
+    int left, top, w, h, count;
+    bool flat;
+    int64_t deadline;
+    Stats full, sampled;
+    double inv_n, variance, sample_inv, sample_variance;
+    size_t offsets[SAMPLES];
+    uint8_t values[SAMPLES][CHANNELS];
+    atomic_int next_tile, last_tile;
+    Peak peaks[TILES];
+} CoarseSearch;
+
+static bool skip_tile(const CoarseSearch *work, int tile) {
+    return tile > atomic_load_explicit(&work->last_tile, memory_order_relaxed) || millis() >= work->deadline;
+}
+
+static bool search_tile(CoarseSearch *work, int tile) {
+    const int ty = tile / GRID, tx = tile % GRID, c = work->target->c;
+    const int x0 = work->left + work->w * tx / GRID, x1 = work->left + work->w * (tx + 1) / GRID;
+    const int y0 = work->top + work->h * ty / GRID, y1 = work->top + work->h * (ty + 1) / GRID;
+    Peak candidates[SHORTLIST];
+    for (int k = 0; k < SHORTLIST; ++k) candidates[k] = (Peak) {.score = -INFINITY};
+    for (int y = y0; y < y1 && x0 < x1; ++y) {
+        if (skip_tile(work, tile)) return false;
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t *p = pixel(work->src, x, y);
+            Stats s = {0};
+            // Separate the hot loops so the compiler sees a fixed channel count.
+            if (c == 1) {
+                for (int i = 0; i < work->count; ++i) measure(&s, p + work->offsets[i], work->values[i], 1);
+            } else {
+                for (int i = 0; i < work->count; ++i) measure(&s, p + work->offsets[i], work->values[i], 3);
+            }
+            const double value = score(&s, &work->sampled, c, work->sample_inv, work->sample_variance, work->flat, true);
+            if (value <= candidates[SHORTLIST - 1].score) continue;
+            int k = SHORTLIST - 1;
+            while (k > 0 && value > candidates[k-1].score) { candidates[k] = candidates[k-1]; --k; }
+            candidates[k] = (Peak) {x, y, value};
+        }
+    }
+    Peak peak = {.score = -INFINITY};
+    for (int k = 0; k < SHORTLIST && isfinite(candidates[k].score); ++k) {
+        if (skip_tile(work, tile) ||
+            !verify(work->src, work->target, candidates[k].x, candidates[k].y, &work->full,
+                    work->inv_n, work->variance, work->flat, work->deadline, &peak)) return false;
+        if (peak.score >= 1) break;
+    }
+    work->peaks[tile] = peak;
+    return true;
+}
+
+static void *search_tiles(void *arg) {
+    CoarseSearch *work = arg;
+    for (;;) {
+        int tile = atomic_fetch_add_explicit(&work->next_tile, 1, memory_order_relaxed);
+        if (skip_tile(work, tile) || !search_tile(work, tile)) return NULL;
+        if (work->peaks[tile].score >= 1) {
+            // Skip only later tiles. The earliest perfect tile still wins, regardless of scheduling.
+            int last = atomic_load_explicit(&work->last_tile, memory_order_relaxed);
+            while (tile < last && !atomic_compare_exchange_weak_explicit(&work->last_tile, &last, tile,
+                    memory_order_relaxed, memory_order_relaxed)) {}
+            return NULL;
+        }
+    }
+}
+
+static int search_coarse(CoarseSearch *work, Peak *peak) {
+    uint64_t samples = (uint64_t) work->w * work->h * work->count * work->target->c;
+    int workers = 1;
+    if (samples >= 2 * SAMPLES_PER_WORKER) {
+        cpu_set_t cpus;
+        if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0)
+            workers = min(min(CPU_COUNT(&cpus), MAX_WORKERS), (int) (samples / SAMPLES_PER_WORKER));
+    }
+    pthread_t helpers[MAX_WORKERS - 1];
+    int started = 0;
+    // Helpers inherit the recognition thread's background scheduling. On creation failure, the
+    // caller and any already-started helpers still cover the same queue and deadline.
+    while (started + 1 < workers && pthread_create(&helpers[started], NULL, search_tiles, work) == 0) ++started;
+    search_tiles(work);
+    for (int i = 0; i < started; ++i) pthread_join(helpers[i], NULL);
+    if (millis() >= work->deadline) return -1;
+    const int last = atomic_load_explicit(&work->last_tile, memory_order_relaxed);
+    for (int tile = 0; tile <= last; ++tile) keep_peak(peak, work->peaks[tile]);
+    return 1;
 }
 
 static int search(const Image *src, const Image *target, int left, int top, int right, int bottom,
@@ -226,38 +326,19 @@ static int search(const Image *src, const Image *target, int left, int top, int 
         add_sample(points, &count, (Point) {(2*x+1)*target->w/(2*nx), (2*y+1)*target->h/(2*ny)});
     }
     for (int i = 0; i < 2*c; ++i) add_sample(points, &count, extrema[i]);
-    size_t offsets[SAMPLES];
-    uint8_t values[SAMPLES][CHANNELS];
-    Stats sampled = {0};
+    CoarseSearch work = {
+        .src = src, .target = target, .left = left, .top = top, .w = w, .h = h, .count = count,
+        .flat = flat, .deadline = deadline, .full = full, .inv_n = inv_n, .variance = variance,
+        .sample_inv = 1.0 / count, .next_tile = 0, .last_tile = TILES - 1,
+    };
     for (int i = 0; i < count; ++i) {
         const uint8_t *p = pixel(target, points[i].x, points[i].y);
-        memcpy(values[i], p, (size_t) c);
-        offsets[i] = ((size_t) points[i].y * src->w + points[i].x) * c;
-        measure(&sampled, p, p, c);
+        memcpy(work.values[i], p, (size_t) c);
+        work.offsets[i] = ((size_t) points[i].y * src->w + points[i].x) * c;
+        measure(&work.sampled, p, p, c);
     }
-    const double sample_inv = 1.0 / count, sample_variance = centered_square(&sampled, c, sample_inv);
-    for (int ty = 0; ty < GRID; ++ty) for (int tx = 0; tx < GRID; ++tx) {
-        Peak candidates[SHORTLIST];
-        for (int k = 0; k < SHORTLIST; ++k) candidates[k] = (Peak) {.score = -INFINITY};
-        for (int y = top + h*ty/GRID; y < top + h*(ty+1)/GRID; ++y) {
-            if (millis() >= deadline) return -1;
-            for (int x = left + w*tx/GRID; x < left + w*(tx+1)/GRID; ++x) {
-                const uint8_t *p = pixel(src, x, y);
-                Stats s = {0};
-                for (int i = 0; i < count; ++i) measure(&s, p + offsets[i], values[i], c);
-                const double value = score(&s, &sampled, c, sample_inv, sample_variance, flat, true);
-                if (value <= candidates[SHORTLIST - 1].score) continue;
-                int k = SHORTLIST - 1;
-                while (k > 0 && value > candidates[k-1].score) { candidates[k] = candidates[k-1]; --k; }
-                candidates[k] = (Peak) {x, y, value};
-            }
-        }
-        for (int k = 0; k < SHORTLIST && isfinite(candidates[k].score); ++k) {
-            if (!verify(src, target, candidates[k].x, candidates[k].y, &full, inv_n, variance, flat, deadline, peak)) return -1;
-            if (peak->score >= 1) return 1;
-        }
-    }
-    return 1;
+    work.sample_variance = centered_square(&work.sampled, c, work.sample_inv);
+    return search_coarse(&work, peak);
 }
 
 JNIEXPORT jint JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_find(

@@ -102,16 +102,19 @@ internal data class ImageOptions(
 
 internal const val MAX_IMAGE_TEMPLATES = 32
 internal const val DEFAULT_IMAGE_GROUP_ID = "default"
+internal val IMAGE_SCAN_INTERVAL_MS = 200..10_000
 
 internal data class ImageGroup(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "默认组",
     val stopAfterMs: Long = 0,
     val endAction: GroupEndAction = GroupEndAction.NONE,
+    val scanIntervalMs: Int? = null,
 ) {
     init {
         require(name.isNotBlank() && name.length <= 80) { "组名须为 1～80 个字符" }
         require(stopAfterMs >= 0) { "结束倒计时须为非负整数 ms" }
+        require(scanIntervalMs == null || scanIntervalMs in IMAGE_SCAN_INTERVAL_MS) { "扫描间隔须为 200～10000 ms" }
     }
 }
 

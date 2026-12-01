@@ -20,8 +20,8 @@ android {
         applicationId = "jiannlee22.funnytool"
         minSdk = 26
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1013").get().toInt()
-        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.2").get()
+        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1014").get().toInt()
+        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.3").get()
     }
     splits {
         abi {
@@ -52,7 +52,7 @@ android {
             isMinifyEnabled = false
         }
     }
-    buildFeatures { compose = true; buildConfig = true }
+    buildFeatures { compose = true; buildConfig = true; aidl = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -64,6 +64,8 @@ kotlin {
 }
 
 dependencies {
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")

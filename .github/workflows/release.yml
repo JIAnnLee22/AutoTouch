@@ -143,6 +143,9 @@ jobs:
           # shellcheck disable=SC2016
           printf 'Android 8.0+ · package `jiannlee22.funnytool`\n\n' > dist/NOTES.md
           printf '每台设备只安装对应架构的一个 APK。多数 ARM 手机选择 arm64-v8a；若不确定，可用 `adb shell getprop ro.product.cpu.abilist` 查询。\n\n' >> dist/NOTES.md
+          if [[ "$RELEASE_TAG" == 'v0.2.3' ]]; then
+            printf '本版支持为图像组单独设置扫描间隔；组正常结束后可按包名强行停止应用（可选同包名分身）或重启设备。这两项需要 Shizuku 13+，跨用户操作受系统限制。建议仅向私有签名构建授予 Shizuku 权限。\n\n' >> dist/NOTES.md
+          fi
           if [[ "$PRIVATE_SIGNED" == 'true' ]]; then
             printf '使用仓库配置的私有密钥签名，可在签名一致时覆盖升级。\n' >> dist/NOTES.md
           else

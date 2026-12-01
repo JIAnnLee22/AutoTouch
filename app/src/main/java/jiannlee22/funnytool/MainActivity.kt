@@ -82,6 +82,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import jiannlee22.funnytool.image.ImageCaptureService
 import jiannlee22.funnytool.image.ImageMode
 import jiannlee22.funnytool.image.ImageScreen
+import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,7 +125,10 @@ private fun FunnyHome(model: MainViewModel = viewModel()) {
                     Tab(selected = tab == selected, onClick = { selected = tab }, text = { Text(tab.title) })
                 }
             }
-            TextButton(onClick = { ImageCaptureService.stop(); model.stop(); TapAccessibilityService.instance?.closeImageToolbar() },
+            TextButton(onClick = {
+                PrivilegedEndActions.cancelPending()
+                ImageCaptureService.stop(); model.stop(); TapAccessibilityService.instance?.closeImageToolbar()
+            },
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 modifier = Modifier.fillMaxWidth()) { Text("紧急停止全部任务") }
         }
@@ -315,12 +319,12 @@ private fun TimedScreen(model: MainViewModel) {
     groupAction?.let { action -> AlertDialog(onDismissRequest = { groupAction = null },
         title = { Text(if (action == "add") "新建组" else "编辑组") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = groupName, onValueChange = { groupName = it }, label = { Text("组名") }, singleLine = true)
                 GroupEndActionPicker(endAction) { endAction = it }
             }
         },
-        confirmButton = { TextButton(enabled = groupName.isNotBlank(), onClick = {
+        confirmButton = { TextButton(enabled = groupName.isNotBlank() && endAction.error() == null, onClick = {
             if (action == "add") model.addGroup(groupName, endAction) else model.editGroup(groupName, endAction)
             groupAction = null
         }) { Text("保存") } }, dismissButton = { TextButton(onClick = { groupAction = null }) { Text("取消") } }) }
@@ -442,6 +446,7 @@ private fun PermissionsScreen() {
                 }
             }
         }
+        item { ShizukuPermissionCard() }
         if (Build.VERSION.SDK_INT >= 33) item {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -473,6 +478,54 @@ private fun ErrorCard(message: String) {
     Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(16.dp)) {
         Text(message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer)
     }
+}
+
+@Composable
+private fun ShizukuPermissionCard() {
+    val requestCode = 21
+    var access by remember { mutableStateOf(shizukuAccess()) }
+    var disclosure by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    DisposableEffect(Unit) {
+        val received = Shizuku.OnBinderReceivedListener { access = shizukuAccess() }
+        val dead = Shizuku.OnBinderDeadListener { access = ShizukuAccess.OFFLINE }
+        val result = Shizuku.OnRequestPermissionResultListener { code, _ ->
+            if (code == requestCode) {
+                access = shizukuAccess()
+                error = if (access == ShizukuAccess.UNAUTHORIZED) "未授权。可在 Shizuku 的「已授权应用」中更改。" else null
+            }
+        }
+        Shizuku.addBinderReceivedListenerSticky(received)
+        Shizuku.addBinderDeadListener(dead)
+        Shizuku.addRequestPermissionResultListener(result)
+        onDispose {
+            Shizuku.removeBinderReceivedListener(received)
+            Shizuku.removeBinderDeadListener(dead)
+            Shizuku.removeRequestPermissionResultListener(result)
+        }
+    }
+    LifecycleResumeEffect(Unit) { access = shizukuAccess(); onPauseOrDispose { } }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Shizuku · 系统结束动作", fontWeight = FontWeight.SemiBold)
+            Text(access.label)
+            Text("仅强行停止应用和重启设备需要此权限。请安装并启动 Shizuku 13+（无线调试、ADB 或 Root）。",
+                style = MaterialTheme.typography.bodySmall)
+            if (access == ShizukuAccess.UNAUTHORIZED) {
+                OutlinedButton(onClick = { disclosure = true }) { Text("授权 Shizuku") }
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+    if (disclosure) AlertDialog(onDismissRequest = { disclosure = false }, title = { Text("授权系统结束动作？") },
+        text = { Text("已授权时，选中组正常结束可强行停止其他应用或重启整台设备。仅为可信安装包授权；共享开发签名的私钥公开，建议使用私有签名构建。") },
+        confirmButton = { TextButton(onClick = {
+            disclosure = false
+            error = null
+            access = shizukuAccess()
+            if (access == ShizukuAccess.UNAUTHORIZED) runCatching { Shizuku.requestPermission(requestCode) }
+                .onFailure { error = "无法请求授权，请启动 Shizuku 或在其设置内授权。" }
+        }) { Text("继续授权") } }, dismissButton = { TextButton(onClick = { disclosure = false }) { Text("取消") } })
 }
 
 @Composable

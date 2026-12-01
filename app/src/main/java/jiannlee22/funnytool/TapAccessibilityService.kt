@@ -310,25 +310,28 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         roundRegionIds = emptySet()
         val action = runEndAction
         runEndAction = GroupEndAction.NONE
-        val result = performEndAction(action)
-        result?.let { report("$message；$it") }
-        Toast.makeText(this, state.value.message, Toast.LENGTH_LONG).show()
+        if (action == GroupEndAction.NONE) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        else performEndAction(action) { result ->
+            if (state.value.mode == RunMode.IDLE && state.value.message == message) report("$message；$result")
+            Toast.makeText(this, "$message；$result", Toast.LENGTH_LONG).show()
+        }
         // Keep the final count visible until the user closes or starts another run.
     }
 
-    /** Returns a status message for a configured action; does not submit a touch gesture. */
-    internal fun performEndAction(action: GroupEndAction): String? {
-        if (action == GroupEndAction.NONE) return null
-        if (!action.supported) return "结束动作「${action.title}」需要 Android 9+"
+    /** Reports the result for a configured action without submitting a touch gesture. */
+    internal fun performEndAction(action: GroupEndAction, result: (String) -> Unit) {
+        if (action.type == EndActionType.NONE) return
+        if (action.type.privileged) return PrivilegedEndActions.perform(applicationContext, action, result)
+        if (!action.type.supported) return result("结束动作「${action.title}」需要 Android 9+")
         val performed = runCatching {
             if (instance !== this || !unlocked()) false
-            else when (action) {
-                GroupEndAction.HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
-                GroupEndAction.LOCK_SCREEN -> if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) else false
-                GroupEndAction.NONE -> false
+            else when (action.type) {
+                EndActionType.HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
+                EndActionType.LOCK_SCREEN -> if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) else false
+                else -> false
             }
         }.getOrDefault(false)
-        return if (performed) "已请求${action.title}" else "结束动作「${action.title}」未执行（系统不可用或屏幕已锁定）"
+        result(if (performed) "已请求${action.title}" else "结束动作「${action.title}」未执行（系统不可用或屏幕已锁定）")
     }
 
     private fun removeToolbar() {

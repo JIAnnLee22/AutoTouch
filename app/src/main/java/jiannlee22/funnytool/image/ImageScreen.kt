@@ -435,6 +435,8 @@ private fun ImageGroupsCard(config: ImageConfig, editable: Boolean, onSelect: (S
                     Column {
                         Text("${group.name} · ${config.templates.count { it.groupId == group.id }} 个模板")
                         Text(groupCountdownLabel(group), style = MaterialTheme.typography.bodySmall)
+                        val interval = group.scanIntervalMs?.let { "$it ms" } ?: "沿用全局"
+                        Text("扫描间隔：$interval", style = MaterialTheme.typography.bodySmall)
                         Text("结束动作：${group.endAction.title}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -458,20 +460,27 @@ private fun ImageGroupDialog(group: ImageGroup, isNew: Boolean, onDismiss: () ->
     var name by remember(group.id) { mutableStateOf(group.name) }
     var duration by remember(group.id) { mutableStateOf(group.stopAfterMs.toString()) }
     var endAction by remember(group.id) { mutableStateOf(group.endAction) }
+    var scanInterval by remember(group.id) { mutableStateOf(group.scanIntervalMs?.toString().orEmpty()) }
     val durationMs = duration.toLongOrNull()?.takeIf { it >= 0 }
+    val scanMs = scanInterval.toIntOrNull()?.takeIf { it in IMAGE_SCAN_INTERVAL_MS }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (isNew) "新建图像组" else "编辑图像组") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("组名") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
+                NumberField("扫描间隔 (ms，200～10000)", scanInterval, true) { scanInterval = it }
+                Text("留空沿用全局设置。填得越大，截图与识别越少，但反应越慢。",
+                    style = MaterialTheme.typography.bodySmall)
                 NumberField("结束倒计时 (ms)", duration, true) { duration = it }
                 Text("0 = 不限时。暂停时冻结，恢复后继续。到期或单次识别完成后可执行结束动作。",
                     style = MaterialTheme.typography.bodySmall)
                 GroupEndActionPicker(endAction) { endAction = it }
             }
         }, confirmButton = {
-            TextButton(enabled = name.trim().length in 1..80 && durationMs != null,
-                onClick = { durationMs?.let { onSave(group.copy(name = name.trim(), stopAfterMs = it, endAction = endAction)) } }) { Text("保存") }
+            TextButton(enabled = name.trim().length in 1..80 && durationMs != null &&
+                (scanInterval.isEmpty() || scanMs != null) && endAction.error() == null,
+                onClick = { durationMs?.let { onSave(group.copy(name = name.trim(), stopAfterMs = it, endAction = endAction,
+                    scanIntervalMs = scanMs)) } }) { Text("保存") }
         }, dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }
 

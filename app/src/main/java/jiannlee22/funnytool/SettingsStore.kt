@@ -82,11 +82,11 @@ class SettingsStore(private val context: Context, scope: CoroutineScope) {
     }
 
     private fun encode(config: AppConfig): String = JSONObject().apply {
-        put("version", 5)
+        put("version", 6)
         put("selectedGroupId", config.selectedGroupId)
         put("groups", JSONArray().apply {
             config.groups.forEach { group -> put(JSONObject().apply {
-                put("id", group.id); put("name", group.name); put("endAction", group.endAction.name)
+                put("id", group.id); put("name", group.name); putEndAction(group.endAction)
                 group.screen?.let { s ->
                     put("screen", JSONArray(listOf(s.widthPx, s.heightPx, s.leftPx, s.topPx, s.rightPx, s.bottomPx)))
                 }
@@ -140,7 +140,7 @@ class SettingsStore(private val context: Context, scope: CoroutineScope) {
             id = if (version < 3) DEFAULT_GROUP_ID else root.getString("id"),
             name = if (version < 3) "默认组" else root.getString("name"),
             regions = regions, screen = screen,
-            endAction = if (version < 5) GroupEndAction.NONE else GroupEndAction.valueOf(root.getString("endAction")),
+            endAction = if (version < 5) GroupEndAction.NONE else root.readEndAction(allowPrivileged = version >= 6),
         )
     }
 
@@ -151,7 +151,7 @@ class SettingsStore(private val context: Context, scope: CoroutineScope) {
 
     private fun decodeRoot(root: JSONObject, importingFile: Boolean = false): AppConfig {
         val version = if (importingFile) root.configInt("version") else root.getInt("version")
-        require(version in 1..5) { "不支持的配置版本" }
+        require(version in 1..6) { "不支持的配置版本" }
         val config = if (version < 3) AppConfig(groups = listOf(decodeGroup(root, version, importingFile))) else {
             val groups = root.getJSONArray("groups")
             AppConfig(List(groups.length()) { decodeGroup(groups.getJSONObject(it), version, importingFile) }, root.getString("selectedGroupId"))

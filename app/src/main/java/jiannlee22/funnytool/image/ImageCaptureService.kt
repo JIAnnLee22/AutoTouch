@@ -15,11 +15,13 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import jiannlee22.funnytool.FunnyToolApp
 import jiannlee22.funnytool.GroupEndAction
 import jiannlee22.funnytool.MainActivity
+import jiannlee22.funnytool.PrivilegedEndActions
 import jiannlee22.funnytool.R
 import jiannlee22.funnytool.TapAccessibilityService
 import java.util.concurrent.Executors
@@ -146,9 +148,12 @@ internal class ImageCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop" || intent?.action == "stop_all") {
-            if (intent.action == "stop_all") TapAccessibilityService.instance?.let {
-                it.stop("已紧急停止全部任务")
-                it.closeImageToolbar()
+            if (intent.action == "stop_all") {
+                PrivilegedEndActions.cancelPending()
+                TapAccessibilityService.instance?.let {
+                    it.stop("已紧急停止全部任务")
+                    it.closeImageToolbar()
+                }
             }
             stop()
             stopSelf()
@@ -174,8 +179,13 @@ internal class ImageCaptureService : Service() {
             }
             val projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(input.code, input.data)
                 ?: error("没有有效的屏幕捕获授权")
+            val group = if (input.purpose == ImagePurpose.RUN) {
+                (application as FunnyToolApp).images.state.value.config.groups.firstOrNull { it.id == input.groupId }
+                    ?: error("运行组不存在，请重新选择")
+            } else null
+            val captureMs = group?.scanIntervalMs ?: input.options.captureMs
             val generation = ++epoch
-            val capture = ProjectionFrames(this, projection, input.options.captureMs) { message ->
+            val capture = ProjectionFrames(this, projection, captureMs) { message ->
                 scope.launch { if (epoch == generation) end(message, error = true) }
             }
             frames = capture
@@ -186,7 +196,7 @@ internal class ImageCaptureService : Service() {
                     // Do not create the virtual display or read any frames during the preview countdown.
                     capture.start()
                     log("开始屏幕捕获：${if (input.purpose == ImagePurpose.RUN) "图像点击" else "单次预览（不点击）"}")
-                    process(input)
+                    process(input, group, captureMs)
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) { end("图像功能异常：${failure.message}", error = true) }
@@ -222,12 +232,9 @@ internal class ImageCaptureService : Service() {
             .setContentIntent(open).addAction(0, "停止图像功能", stop).addAction(0, "全部停止", all).setOngoing(true).build()
     }
 
-    private suspend fun process(input: Request) {
+    private suspend fun process(input: Request, group: ImageGroup?, captureMs: Int) {
         val store = (application as FunnyToolApp).images
         val config = store.state.value.config
-        val group = if (input.purpose == ImagePurpose.RUN) {
-            config.groups.firstOrNull { it.id == input.groupId } ?: error("运行组不存在，请重新选择")
-        } else null
         val configured = when (input.purpose) {
             ImagePurpose.RUN -> config.templates.filter { it.groupId == group!!.id && it.enabled }.sortedByDescending { it.priority }
             ImagePurpose.TEST -> listOfNotNull(input.template)
@@ -274,6 +281,9 @@ internal class ImageCaptureService : Service() {
                 message = "${runningGroup.name} · 正在识别屏幕")
             startCountdown()
             val options = input.options
+            val scanMs = runningGroup.scanIntervalMs ?: options.recognitionMs
+            // The display may not have produced a frame at the very first poll.
+            val firstFrameTimeout = maxOf(8000L, 2L * captureMs + 2000)
             var nextScan = 0L
             var firstFrameAt = now()
             var lastScannedAt = 0L
@@ -315,15 +325,15 @@ internal class ImageCaptureService : Service() {
                                 updatePending()
                                 if (!scanned) {
                                     scanned = true
-                                    launchTapLoop(queue, options)
+                                    launchTapLoop(queue, scanMs, captureMs)
                                 }
                                 lastScannedAt = now()
                             }
                             val work = now() - started
-                            val interval = maxOf(options.recognitionMs.toLong(), work + 50)
+                            val interval = maxOf(scanMs.toLong(), work + 50)
                             nextScan = started + interval
                         } finally { frame.release() }
-                    } else if (!scanned && timestamp - firstFrameAt > 8000 || scanned && timestamp - lastScannedAt > 30_000) {
+                    } else if (!scanned && timestamp - firstFrameAt > firstFrameTimeout || scanned && timestamp - lastScannedAt > 30_000) {
                         error("无法继续读取屏幕画面")
                     }
                 }
@@ -331,7 +341,7 @@ internal class ImageCaptureService : Service() {
                     finishRun("单次识别已完成")
                     break
                 }
-                delay(25)
+                delay((nextScan - now()).coerceIn(25L, 250L))
             }
         } finally {
             // withContext waits for a running native call before the cached pixels are freed.
@@ -352,8 +362,8 @@ internal class ImageCaptureService : Service() {
         @Suppress("UNREACHABLE_CODE") null
     }
 
-    private fun launchTapLoop(queue: ImageTasks, options: ImageOptions) {
-        val ttl = maxOf(3000L, 2L * maxOf(options.recognitionMs, options.captureMs) + 200)
+    private fun launchTapLoop(queue: ImageTasks, scanMs: Int, captureMs: Int) {
+        val ttl = maxOf(3000L, 2L * maxOf(scanMs, captureMs) + 200)
         tapJob = scope.launch {
             try {
                 while (!finishing) {
@@ -453,9 +463,16 @@ internal class ImageCaptureService : Service() {
         val action = runEndAction
         end(message, countdownExpired = countdownExpired)
         if (action != GroupEndAction.NONE) {
-            val result = TapAccessibilityService.instance?.performEndAction(action) ?: "无障碍服务未连接，未执行结束动作"
-            log(result)
-            report("$message；$result")
+            fun onResult(result: String) {
+                if (state.value.mode == ImageMode.IDLE && state.value.message == message) {
+                    log(result)
+                    report("$message；$result")
+                }
+                if (action.type.privileged) Toast.makeText(applicationContext, result, Toast.LENGTH_LONG).show()
+            }
+            val service = TapAccessibilityService.instance
+            if (service != null) service.performEndAction(action, ::onResult)
+            else onResult("无障碍服务未连接，未执行结束动作")
         }
     }
 

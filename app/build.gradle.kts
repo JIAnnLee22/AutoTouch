@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -20,8 +22,8 @@ android {
         applicationId = "jiannlee22.funnytool"
         minSdk = 26
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1016").get().toInt()
-        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.5").get()
+        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1017").get().toInt()
+        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.6").get()
     }
     splits {
         abi {
@@ -35,15 +37,31 @@ android {
         .map { System.getenv(it) }
     val suppliedSigningValues = signingValues.count { !it.isNullOrBlank() }
     require(suppliedSigningValues == 0 || suppliedSigningValues == 4) { "Provide all four ANDROID signing variables, or none." }
-    val privateSigning = suppliedSigningValues == 4
+    val localSigningFile = rootProject.file(".signing/signing.properties")
+    val resolvedSigning = if (suppliedSigningValues == 4) {
+        listOf(signingValues[0]!!, signingValues[1]!!, signingValues[2]!!, signingValues[3]!!)
+    } else if (localSigningFile.isFile) {
+        val props = Properties().apply { localSigningFile.inputStream().use(::load) }
+        val values = listOf("storeFile", "storePassword", "keyAlias", "keyPassword").map { props.getProperty(it)?.trim().orEmpty() }
+        require(values.all { it.isNotEmpty() }) { ".signing/signing.properties must define storeFile, storePassword, keyAlias, and keyPassword." }
+        listOf(rootProject.file(values[0]).path, values[1], values[2], values[3])
+    } else null
+    val hasReleaseSigning = resolvedSigning != null && file(resolvedSigning[0]).isFile
     signingConfigs {
         create("release") {
-            // Explicitly public, app-specific shared development key; never use for production identity.
-            storeFile = if (privateSigning) file(signingValues[0]!!) else rootProject.file("signing/funnytool-shared.p12")
-            storePassword = if (privateSigning) signingValues[1] else "funnytool-public-signing"
-            keyAlias = if (privateSigning) signingValues[2] else "funnytool"
-            keyPassword = if (privateSigning) signingValues[3] else "funnytool-public-signing"
-            if (!privateSigning) storeType = "PKCS12"
+            if (resolvedSigning != null) {
+                storeFile = file(resolvedSigning[0])
+                storePassword = resolvedSigning[1]
+                keyAlias = resolvedSigning[2]
+                keyPassword = resolvedSigning[3]
+                if (resolvedSigning[0].endsWith(".p12", ignoreCase = true)) storeType = "PKCS12"
+            }
+        }
+    }
+    gradle.taskGraph.whenReady {
+        val releasing = allTasks.any { it.project == project && it.name in setOf("packageRelease", "assembleRelease", "bundleRelease") }
+        if (releasing && !hasReleaseSigning) {
+            throw GradleException("Private release signing is required: configure ANDROID_* env vars or .signing/signing.properties.")
         }
     }
     buildTypes {

@@ -9,6 +9,6 @@ local.properties
 *.jks
 *.keystore
 *.p12
-!signing/funnytool-shared.p12
+.signing/
 .env
 .env.*

@@ -8,7 +8,7 @@ Android 设备端自动点击工具，支持 **串行计时点击**和**图像�
 
 从 GitHub Release 下载与设备架构对应的**一个** APK（没有通用包）。多数手机用 `arm64-v8a`，32 位 ARM 用 `armeabi-v7a`，Intel/AMD 模拟器按设备选 `x86_64` 或 `x86`。不确定时运行 `adb shell getprop ro.product.cpu.abilist`，优先选列表中最靠前的受支持 ABI。覆盖安装仍需签名一致。
 
-本地构建需 Android SDK 35、NDK `29.0.14206865` 和 CMake `4.1.2`：运行 `./gradlew :app:assembleRelease`，APK 位于 `app/build/outputs/apk/release/`。
+本地构建需 Android SDK 35、NDK `29.0.14206865` 和 CMake `4.1.2`。Release 仅允许使用私有签名（不回退到共享或临时密钥），可通过 `.signing/signing.properties`（被 Git 忽略）或四项 `ANDROID_KEYSTORE_*` 环境变量提供签名后运行 `./gradlew :app:assembleRelease`，APK 位于 `app/build/outputs/apk/release/`。GitHub Actions 发布需配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 四项 Secrets。
 
 ## 权限确认
 
@@ -54,7 +54,7 @@ Android 设备端自动点击工具，支持 **串行计时点击**和**图像�
 
 - **强行停止应用**：填写完整包名。默认针对当前前台 Android 用户；勾选「所有 Android 用户」可把同包名的分身一起停止。不同包名的分身需填写其真实包名；部分厂商分身、工作资料或受限制用户可能不允许跨用户操作。
 - **重启设备**：正常结束后重启整台设备，不是重启应用，请提前保存其他工作。
-- 这两项需安装并通过无线调试、ADB 或 Root 启动 [Shizuku 13+](https://shizuku.rikka.app/)，然后在「权限确认 → Shizuku」授权。仅无障碍权限不能执行。共享开发签名的私钥公开，任何人都能用其签署替换包；建议只向自己私有签名的构建授予 Shizuku 权限。导入配置后，请在启动前核对组的结束动作。
+- 这两项需安装并通过无线调试、ADB 或 Root 启动 [Shizuku 13+](https://shizuku.rikka.app/)，然后在「权限确认 → Shizuku」授权。仅无障碍权限不能执行。请仅向使用自己私有密钥签名的构建授予 Shizuku 权限；导入配置后，请在启动前核对组的结束动作。
 
 ## 在电脑上编辑配置
 

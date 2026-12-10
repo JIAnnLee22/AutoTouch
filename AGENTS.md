@@ -292,7 +292,9 @@ data class ClickRegion(
 - 上传到用户指定的现有仓库 `git@github.com:JIAnnLee22/AutoTouch.git`，不得覆盖已有历史；首次接入先核对远端内容。
 - 推送 `v主版本.次版本.修订版本`（可带预发布后缀）tag 后，GitHub Actions 执行 lint、按 ABI 构建独立安装包、逐包检查原生库与签名并生成 SHA-256，自动创建 GitHub Release。
 - v0.1.5 云端失败已定位 Maven Central HTTP 429。插件与项目依赖优先使用 Google 托管的公开 Central 镜像 `https://maven-central.storage-download.googleapis.com/maven2/`，保留原源兜底；该镜像在 Google Cloud 文档有使用说明，但不是有支持承诺的正式产品。仅针对明确网络错误做最多 3 次退避重试，编译/配置错误直接失败，保留公开可读的失败摘要。
-- 用户本次明确允许上传签名：创建本仓库专用的固定**共享开发签名** `signing/funnytool-shared.p12`，私钥、公开口令和证书随仓库提交；此项是用户授权的例外，不适用于任何其他私钥或凭据。必须明确公开私钥可被任何人用于伪造安装包，不得称为安全的生产签名，不得复用到其他应用。
-- release 默认使用上述固定签名，不再回退到临时 debug 签名；仍允许四项 `ANDROID_*` 私有签名环境变量/Secrets 完整覆盖，配置不完整时构建失败。已发布后不得静默重新生成共享密钥。
+- 用户已确认切换为**仅使用私有签名**：移除仓库内旧 `signing/funnytool-shared.p12` 固定共享开发签名，禁止任何回退到公开共享签名或临时 debug 签名。
+- 本地私有密钥与配置导出至受 `.gitignore` 忽略的隐藏目录 `.signing/`（`signing.properties`、`funnytool-private.p12`、`github-secrets.txt`），不跟踪变化、不上传；构建 Release 仅支持以下两种完整配置之一，缺失或配置不完整时构建失败：
+  1. 四项 `ANDROID_KEYSTORE_PATH` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` 环境变量（GitHub Actions 使用 `ANDROID_KEYSTORE_BASE64` 等四项 Secrets 解码传入）；
+  2. 本地 `.signing/signing.properties`（未设置环境变量时自动读取）。
 - 用户要求删除未固定签名的两个 Release：`v0.1.1`、`v0.1.2`（不删除 Git tag 或历史）；新固定签名包验证并发布成功后，通过工作流明确白名单删除这两个旧 Release，避免暂时没有可用下载。
 - 本次复核依赖计时：独立和依赖区域的首击都必须经 `sampleDelayMs()` 抽取「本区域基础延迟 + 本区域随机附加延迟」，实际等待到单调时钟截止时间后才提交手势；不因用户怀疑而移除已确认的随机等待。随机按压时长是提交手势后的持续时间，不是点击前附加等待。

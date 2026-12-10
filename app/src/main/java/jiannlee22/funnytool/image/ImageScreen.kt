@@ -54,10 +54,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -74,6 +76,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -809,7 +814,7 @@ private fun ImagePreviewCard(
                         ImagePurpose.TEST -> "匹配测试结果"
                         ImagePurpose.RUN -> "识别截图"
                     }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(if (preview.purpose == ImagePurpose.CROP) "拖动框选，或直接输入归一化边界"
+                    Text(if (preview.purpose == ImagePurpose.CROP) "拖动框选，支持移动位置与调整右/下边界"
                     else "匹配信息显示在截图上方", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -853,6 +858,8 @@ private fun MatchPanel(bitmap: Bitmap, match: ImageMatch?, purpose: ImagePurpose
     }
 }
 
+private enum class CropDragAction { DRAW, MOVE, RESIZE_RIGHT, RESIZE_BOTTOM }
+
 @Composable
 internal fun CropPanel(
     bitmap: Bitmap,
@@ -860,20 +867,37 @@ internal fun CropPanel(
     onUseCrop: (Bitmap) -> Unit,
     actionLabel: String = "用裁剪图新建模板",
     numericFields: Boolean = true,
+    initialSelected: Boolean = false,
     previewModifier: Modifier = Modifier,
     hintText: String? = null,
     onCancel: (() -> Unit)? = null,
 ) {
     val input = remember(bitmap) { BoxInput(RelativeBox(100, 100, 900, 900)) }
-    var selected by remember(bitmap) { mutableStateOf(numericFields) }
-    var dragStart by remember(bitmap) { mutableStateOf<Offset?>(null) }
+    var selected by remember(bitmap) { mutableStateOf(initialSelected) }
+    var moveMode by remember(bitmap) { mutableStateOf(false) }
+    var dragAction by remember(bitmap) { mutableStateOf<CropDragAction?>(null) }
+    var dragStartPos by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    var dragStartBox by remember(bitmap) { mutableStateOf<RelativeBox?>(null) }
     var error by remember(bitmap) { mutableStateOf<String?>(null) }
     val box = input.readOrNull("裁剪范围")
+    val minUnitW = maxOf(1, ceil(2f / bitmap.width.coerceAtLeast(2) * 1000f).toInt()).coerceAtMost(999)
+    val minUnitH = maxOf(1, ceil(2f / bitmap.height.coerceAtLeast(2) * 1000f).toInt()).coerceAtMost(999)
+    val latestSelected by rememberUpdatedState(selected)
+    val latestMoveMode by rememberUpdatedState(moveMode)
+    val latestBox by rememberUpdatedState(box)
+
+    val dynamicHint = when {
+        !selected && dragAction == null -> hintText ?: "没有选框：在截图上拖动手指框出目标图案。"
+        selected && moveMode -> "移动模式：在截图任意处拖动可平移选框；调整好后可点「完成移动」。"
+        selected -> "拖动右边/下边把手可调整大小，拖动框内或点击「移动位置」可平移选框。"
+        else -> hintText ?: "拖动手指框出目标图案。"
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            hintText ?: if (numericFields) "在截图上拖动框选目标图案；数值为相对整张截图的 0～1000 边界。"
-            else "在截图上拖动框选目标图案，然后保存。",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            dynamicHint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(previewModifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height)
@@ -882,36 +906,143 @@ internal fun CropPanel(
                     if (locked) return@pointerInput
                     detectDragGestures(
                         onDragStart = { start ->
-                            dragStart = start
-                            input.set(boxFrom(start, start, size.width, size.height))
+                            dragStartPos = start
+                            val currentBox = latestBox
+                            if (!latestSelected || currentBox == null) {
+                                dragAction = CropDragAction.DRAW
+                                dragStartBox = null
+                                input.set(boxFrom(start, start, size.width, size.height, minUnitW, minUnitH))
+                                return@detectDragGestures
+                            }
+                            if (latestMoveMode) {
+                                dragAction = CropDragAction.MOVE
+                                dragStartBox = currentBox
+                                return@detectDragGestures
+                            }
+                            val l = currentBox.left / 1000f * size.width
+                            val t = currentBox.top / 1000f * size.height
+                            val r = currentBox.right / 1000f * size.width
+                            val b = currentBox.bottom / 1000f * size.height
+                            val boxW = r - l
+                            val boxH = b - t
+                            val midX = (l + r) / 2f
+                            val midY = (t + b) / 2f
+                            val outerTol = 24.dp.toPx()
+                            val baseInner = minOf(12.dp.toPx(), minOf(boxW, boxH) * 0.28f)
+                            val innerRight = if (r >= size.width - 8.dp.toPx()) maxOf(baseInner, 16.dp.toPx()) else baseInner
+                            val innerBottom = if (b >= size.height - 8.dp.toPx()) maxOf(baseInner, 16.dp.toPx()) else baseInner
+                            val edgePad = 10.dp.toPx()
+                            val rightHandleDist = hypot(start.x - r, start.y - midY)
+                            val bottomHandleDist = hypot(start.x - midX, start.y - b)
+                            val nearRight = rightHandleDist <= outerTol ||
+                                (start.x in (r - innerRight)..(r + outerTol) && start.y in (t - edgePad)..(b + edgePad))
+                            val nearBottom = bottomHandleDist <= outerTol ||
+                                (start.y in (b - innerBottom)..(b + outerTol) && start.x in (l - edgePad)..(r + edgePad))
+                            dragAction = when {
+                                nearRight && nearBottom ->
+                                    if (rightHandleDist <= bottomHandleDist) CropDragAction.RESIZE_RIGHT else CropDragAction.RESIZE_BOTTOM
+                                nearRight -> CropDragAction.RESIZE_RIGHT
+                                nearBottom -> CropDragAction.RESIZE_BOTTOM
+                                start.x in l..r && start.y in t..b -> CropDragAction.MOVE
+                                else -> null
+                            }
+                            dragStartBox = currentBox
                         },
                         onDrag = { change, _ ->
+                            val action = dragAction ?: return@detectDragGestures
                             change.consume()
-                            dragStart?.let { start ->
-                                input.set(boxFrom(start, change.position, size.width, size.height))
+                            val wPx = size.width.coerceAtLeast(1)
+                            val hPx = size.height.coerceAtLeast(1)
+                            when (action) {
+                                CropDragAction.DRAW -> {
+                                    input.set(boxFrom(dragStartPos, change.position, wPx, hPx, minUnitW, minUnitH))
+                                }
+                                CropDragAction.MOVE -> {
+                                    val base = dragStartBox ?: return@detectDragGestures
+                                    val w = base.right - base.left
+                                    val h = base.bottom - base.top
+                                    val dLeft = ((change.position.x - dragStartPos.x) / wPx * 1000f).roundToInt()
+                                    val dTop = ((change.position.y - dragStartPos.y) / hPx * 1000f).roundToInt()
+                                    val newLeft = (base.left + dLeft).coerceIn(0, 1000 - w)
+                                    val newTop = (base.top + dTop).coerceIn(0, 1000 - h)
+                                    input.set(RelativeBox(newLeft, newTop, newLeft + w, newTop + h))
+                                }
+                                CropDragAction.RESIZE_RIGHT -> {
+                                    val base = dragStartBox ?: return@detectDragGestures
+                                    val dRight = ((change.position.x - dragStartPos.x) / wPx * 1000f).roundToInt()
+                                    val newRight = (base.right + dRight).coerceIn(base.left + minUnitW, 1000)
+                                    input.set(RelativeBox(base.left, base.top, newRight, base.bottom))
+                                }
+                                CropDragAction.RESIZE_BOTTOM -> {
+                                    val base = dragStartBox ?: return@detectDragGestures
+                                    val dBottom = ((change.position.y - dragStartPos.y) / hPx * 1000f).roundToInt()
+                                    val newBottom = (base.bottom + dBottom).coerceIn(base.top + minUnitH, 1000)
+                                    input.set(RelativeBox(base.left, base.top, base.right, newBottom))
+                                }
                             }
                         },
-                        onDragEnd = { selected = true; dragStart = null },
-                        onDragCancel = { dragStart = null },
+                        onDragEnd = {
+                            if (dragAction == CropDragAction.DRAW) selected = true
+                            dragAction = null
+                            dragStartBox = null
+                        },
+                        onDragCancel = {
+                            dragAction = null
+                            dragStartBox = null
+                        },
                     )
                 }) {
                 Image(bitmap = bitmap.asImageBitmap(), contentDescription = "待裁剪截图",
                     modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 Canvas(Modifier.fillMaxSize()) {
-                    if (selected || dragStart != null) box?.let { drawCrop(it) }
+                    if (selected || dragAction == CropDragAction.DRAW) {
+                        box?.let { drawCrop(it, dragAction, moveMode, showHandles = selected) }
+                    }
                 }
             }
         }
         if (bitmap.width >= 2 && bitmap.height >= 2) {
             val previewRect = box?.let { cropRect(bitmap, it) }
-            val info = if ((selected || dragStart != null) && previewRect != null) {
+            val info = if ((selected || dragAction == CropDragAction.DRAW) && previewRect != null) {
                 "原图 ${bitmap.width}×${bitmap.height} px · 选中 ${previewRect.width}×${previewRect.height} px"
             } else {
-                "原图 ${bitmap.width}×${bitmap.height} px"
+                "原图 ${bitmap.width}×${bitmap.height} px · 尚未框选"
             }
             Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (numericFields) BoxFields("裁剪范围", input, !locked)
+        if (selected) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (moveMode) {
+                    FilledTonalButton(
+                        onClick = { moveMode = false },
+                        enabled = !locked,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) { Text("完成移动") }
+                } else {
+                    OutlinedButton(
+                        onClick = { moveMode = true },
+                        enabled = !locked,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) { Text("移动位置") }
+                }
+                OutlinedButton(
+                    onClick = {
+                        selected = false
+                        moveMode = false
+                        error = null
+                    },
+                    enabled = !locked,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) { Text("重框") }
+            }
+        } else if (numericFields) {
+            OutlinedButton(
+                onClick = { selected = true },
+                enabled = !locked,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) { Text("手动输入边界") }
+        }
+        if (numericFields && selected) BoxFields("裁剪范围", input, !locked) { selected = true }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (onCancel != null) {
@@ -962,20 +1093,27 @@ private fun cropRect(bitmap: Bitmap, selection: RelativeBox): PixelBox {
     return PixelBox(left, top, right, bottom)
 }
 
-private fun boxFrom(start: Offset, end: Offset, width: Int, height: Int): RelativeBox {
+private fun boxFrom(start: Offset, end: Offset, width: Int, height: Int, minUnitW: Int = 1, minUnitH: Int = 1): RelativeBox {
     if (width <= 0 || height <= 0) return RelativeBox()
     fun x(value: Float) = (value.coerceIn(0f, width.toFloat()) / width * 1000f)
         .roundToInt().coerceIn(0, 1000)
     fun y(value: Float) = (value.coerceIn(0f, height.toFloat()) / height * 1000f)
         .roundToInt().coerceIn(0, 1000)
-    val left = min(x(start.x), x(end.x)).coerceAtMost(999)
-    val right = max(x(start.x), x(end.x)).coerceAtLeast(left + 1).coerceAtMost(1000)
-    val top = min(y(start.y), y(end.y)).coerceAtMost(999)
-    val bottom = max(y(start.y), y(end.y)).coerceAtLeast(top + 1).coerceAtMost(1000)
+    var left = min(x(start.x), x(end.x)).coerceAtMost(1000 - minUnitW)
+    var right = max(x(start.x), x(end.x)).coerceAtLeast(left + minUnitW).coerceAtMost(1000)
+    if (right - left < minUnitW) left = (right - minUnitW).coerceAtLeast(0)
+    var top = min(y(start.y), y(end.y)).coerceAtMost(1000 - minUnitH)
+    var bottom = max(y(start.y), y(end.y)).coerceAtLeast(top + minUnitH).coerceAtMost(1000)
+    if (bottom - top < minUnitH) top = (bottom - minUnitH).coerceAtLeast(0)
     return RelativeBox(left, top, right, bottom)
 }
 
-private fun DrawScope.drawCrop(box: RelativeBox) {
+private fun DrawScope.drawCrop(
+    box: RelativeBox,
+    dragAction: CropDragAction?,
+    moveMode: Boolean,
+    showHandles: Boolean,
+) {
     val left = box.left / 1000f * size.width
     val top = box.top / 1000f * size.height
     val right = box.right / 1000f * size.width
@@ -985,8 +1123,57 @@ private fun DrawScope.drawCrop(box: RelativeBox) {
     if (bottom < size.height) drawRect(shade, Offset(0f, bottom), Size(size.width, size.height - bottom))
     if (left > 0f) drawRect(shade, Offset(0f, top), Size(left, bottom - top))
     if (right < size.width) drawRect(shade, Offset(right, top), Size(size.width - right, bottom - top))
-    drawRect(Color(0xFF5BE6BC), Offset(left, top), Size(right - left, bottom - top),
+
+    val baseGreen = Color(0xFF5BE6BC)
+    val accentGold = Color(0xFFFFD166)
+    val darkOutline = Color(0xFF101D2D)
+    val borderColor = if (moveMode || dragAction == CropDragAction.MOVE) accentGold else baseGreen
+    drawRect(borderColor, Offset(left, top), Size(right - left, bottom - top),
         style = Stroke(width = 2.dp.toPx()))
+
+    if (showHandles) {
+        val midX = (left + right) / 2f
+        val midY = (top + bottom) / 2f
+        if (moveMode || dragAction == CropDragAction.MOVE) {
+            val cross = minOf(6.dp.toPx(), minOf(right - left, bottom - top) * 0.25f)
+            if (cross >= 2.dp.toPx()) {
+                drawLine(accentGold, Offset(midX - cross, midY), Offset(midX + cross, midY), strokeWidth = 1.6.dp.toPx())
+                drawLine(accentGold, Offset(midX, midY - cross), Offset(midX, midY + cross), strokeWidth = 1.6.dp.toPx())
+            }
+        }
+        val pillLong = 20.dp.toPx()
+        val pillThick = 5.dp.toPx()
+        val pad = 1.5.dp.toPx()
+        val rightX = right.coerceIn(pillThick / 2f + pad, (size.width - pillThick / 2f - pad).coerceAtLeast(pillThick / 2f + pad))
+        val rightColor = if (dragAction == CropDragAction.RESIZE_RIGHT) accentGold else baseGreen
+        drawRoundRect(
+            color = darkOutline,
+            topLeft = Offset(rightX - pillThick / 2f - pad, midY - pillLong / 2f - pad),
+            size = Size(pillThick + pad * 2f, pillLong + pad * 2f),
+            cornerRadius = CornerRadius(pillThick, pillThick),
+        )
+        drawRoundRect(
+            color = rightColor,
+            topLeft = Offset(rightX - pillThick / 2f, midY - pillLong / 2f),
+            size = Size(pillThick, pillLong),
+            cornerRadius = CornerRadius(pillThick / 2f, pillThick / 2f),
+        )
+
+        val bottomY = bottom.coerceIn(pillThick / 2f + pad, (size.height - pillThick / 2f - pad).coerceAtLeast(pillThick / 2f + pad))
+        val bottomColor = if (dragAction == CropDragAction.RESIZE_BOTTOM) accentGold else baseGreen
+        drawRoundRect(
+            color = darkOutline,
+            topLeft = Offset(midX - pillLong / 2f - pad, bottomY - pillThick / 2f - pad),
+            size = Size(pillLong + pad * 2f, pillThick + pad * 2f),
+            cornerRadius = CornerRadius(pillThick, pillThick),
+        )
+        drawRoundRect(
+            color = bottomColor,
+            topLeft = Offset(midX - pillLong / 2f, bottomY - pillThick / 2f),
+            size = Size(pillLong, pillThick),
+            cornerRadius = CornerRadius(pillThick / 2f, pillThick / 2f),
+        )
+    }
 }
 
 private fun DrawScope.drawMatch(match: ImageMatch, imageWidth: Int, imageHeight: Int) {
@@ -1217,6 +1404,7 @@ private fun TemplateCropDialog(
                         onUseCrop = onApply,
                         actionLabel = "应用裁剪",
                         numericFields = true,
+                        initialSelected = true,
                         previewModifier = Modifier.widthIn(max = previewWidth),
                         hintText = "在模板图上拖动框选要保留的区域，也可微调 0～1000 边界。",
                         onCancel = onDismiss,
@@ -1337,15 +1525,15 @@ private fun RangeFields(label: String, input: RangeInput, enabled: Boolean) {
 }
 
 @Composable
-private fun BoxFields(label: String, input: BoxInput, enabled: Boolean) {
+private fun BoxFields(label: String, input: BoxInput, enabled: Boolean, onEdited: () -> Unit = {}) {
     Text("$label（左/上/右/下，0～1000）", style = MaterialTheme.typography.labelLarge)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        NumberField("左", input.left, enabled, modifier = Modifier.weight(1f)) { input.left = it }
-        NumberField("上", input.top, enabled, modifier = Modifier.weight(1f)) { input.top = it }
+        NumberField("左", input.left, enabled, modifier = Modifier.weight(1f)) { input.left = it; onEdited() }
+        NumberField("上", input.top, enabled, modifier = Modifier.weight(1f)) { input.top = it; onEdited() }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        NumberField("右", input.right, enabled, modifier = Modifier.weight(1f)) { input.right = it }
-        NumberField("下", input.bottom, enabled, modifier = Modifier.weight(1f)) { input.bottom = it }
+        NumberField("右", input.right, enabled, modifier = Modifier.weight(1f)) { input.right = it; onEdited() }
+        NumberField("下", input.bottom, enabled, modifier = Modifier.weight(1f)) { input.bottom = it; onEdited() }
     }
 }
 

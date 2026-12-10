@@ -35,6 +35,7 @@ internal class ImageOverlayConsentActivity : ComponentActivity() {
                         groupId = config.selectedGroupId,
                     )
                 } else {
+                    service.cancelPendingAutoCrop()
                     ImageCaptureService.report("未获得屏幕共享授权，已取消")
                 }
             }

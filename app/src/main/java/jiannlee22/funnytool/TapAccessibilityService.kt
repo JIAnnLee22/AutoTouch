@@ -121,6 +121,9 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         private const val KEY_TOOLBAR_X = "toolbar_x"
         private const val KEY_TOOLBAR_Y = "toolbar_y"
         private const val KEY_TOOLBAR_COLLAPSED = "toolbar_collapsed"
+        private const val KEY_IMAGE_TOOLBAR_X = "image_toolbar_x"
+        private const val KEY_IMAGE_TOOLBAR_Y = "image_toolbar_y"
+        private const val KEY_IMAGE_TOOLBAR_COLLAPSED = "image_toolbar_collapsed"
         private val mutableState = MutableStateFlow(RuntimeState())
         val state = mutableState.asStateFlow()
         fun setTargetTriggerCount(count: Long) {
@@ -154,6 +157,9 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     private var imageToolbarParams: WindowManager.LayoutParams? = null
     private var imageCrop: ComposeView? = null
     private var imageSampling = false
+    private var pendingAutoCrop = false
+    private var sawAutoCropActive = false
+    private var imageStateObserverStarted = false
     private var cropSaving by mutableStateOf(false)
     private var cropMessage by mutableStateOf<String?>(null)
     val hasImageToolbar get() = imageToolbar != null
@@ -222,6 +228,28 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         if (!displayRegistered) {
             displays.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
             displayRegistered = true
+        }
+        if (!imageStateObserverStarted) {
+            imageStateObserverStarted = true
+            scope.launch {
+                ImageCaptureService.state.collect { runtime ->
+                    if (!pendingAutoCrop) {
+                        sawAutoCropActive = false
+                        return@collect
+                    }
+                    if (runtime.mode != ImageMode.IDLE) {
+                        sawAutoCropActive = true
+                        return@collect
+                    }
+                    if (sawAutoCropActive) {
+                        pendingAutoCrop = false
+                        sawAutoCropActive = false
+                        if (runtime.preview?.purpose == ImagePurpose.CROP && imageToolbar != null) {
+                            openImageCrop()
+                        }
+                    }
+                }
+            }
         }
         if (restoreToolbar) {
             val space = screenSpace()
@@ -461,6 +489,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
                         },
                         move = ::moveToolbar,
                         onMoveEnd = ::saveToolbarPosition,
+                        onSnapEdge = ::snapToolbarToEdge,
                     )
                 }
             }
@@ -472,6 +501,20 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     private fun saveToolbarPosition() {
         val layout = toolbarParams ?: return
         runtimePrefs.edit().putInt(KEY_TOOLBAR_X, layout.x).putInt(KEY_TOOLBAR_Y, layout.y).apply()
+    }
+
+    private fun snapToolbarToEdge() {
+        val view = toolbar ?: return
+        val layout = toolbarParams ?: return
+        val space = capturedScreen ?: return
+        val midX = space.leftPx + space.usableWidth / 2
+        val targetX = if (layout.x + view.width / 2 < midX) space.leftPx
+        else maxOf(space.leftPx, space.rightPx - view.width)
+        if (layout.x != targetX) {
+            layout.x = targetX
+            runCatching { windows.updateViewLayout(view, layout) }.onFailure { stop("工具条不可用，已停止") }
+        }
+        saveToolbarPosition()
     }
 
     private fun moveToolbar(dx: Float, dy: Float) {
@@ -490,18 +533,34 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         if (imageToolbar != null || !unlocked()) return
         val space = screenSpace()
         if (!space.valid()) return
+        val savedX = runtimePrefs.getInt(KEY_IMAGE_TOOLBAR_X, Int.MIN_VALUE)
+        val savedY = runtimePrefs.getInt(KEY_IMAGE_TOOLBAR_Y, Int.MIN_VALUE)
+        val initialCollapsed = runtimePrefs.getBoolean(KEY_IMAGE_TOOLBAR_COLLAPSED, false)
         val layout = params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT)
-        layout.x = space.leftPx + space.usableWidth / 2
-        layout.y = space.topPx + space.usableHeight / 5
+        layout.x = if (savedX == Int.MIN_VALUE) space.leftPx + space.usableWidth / 2
+        else savedX.coerceIn(space.leftPx, maxOf(space.leftPx, space.rightPx - 1))
+        layout.y = if (savedY == Int.MIN_VALUE) space.topPx + space.usableHeight / 5
+        else savedY.coerceIn(space.topPx, maxOf(space.topPx, space.bottomPx - 1))
         layout.title = "FunnyTool image controls"
         val view = composeWindow().apply {
             visibility = if (imageSampling) View.INVISIBLE else View.VISIBLE
             setContent { FunnyTheme {
-                ImageOverlayToolbar(::moveImageToolbar, { requestOverlayCapture(ImagePurpose.RUN) },
-                    { requestOverlayCapture(ImagePurpose.CROP) }, ::openImageCrop, {
+                ImageOverlayToolbar(
+                    initialCollapsed = initialCollapsed,
+                    onCollapsedChange = { collapsed ->
+                        runtimePrefs.edit().putBoolean(KEY_IMAGE_TOOLBAR_COLLAPSED, collapsed).apply()
+                    },
+                    move = ::moveImageToolbar,
+                    onMoveEnd = ::saveImageToolbarPosition,
+                    onSnapEdge = ::snapImageToolbarToEdge,
+                    start = { requestOverlayCapture(ImagePurpose.RUN) },
+                    capture = { requestOverlayCapture(ImagePurpose.CROP) },
+                    crop = ::openImageCrop,
+                    close = {
                         ImageCaptureService.stop()
                         closeImageToolbar()
-                    })
+                    },
+                )
             } }
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> moveImageToolbar(0f, 0f) }
         }
@@ -511,6 +570,26 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
             closeImageToolbar()
             ImageCaptureService.report("无法打开图像识别悬浮窗：${it.message}")
         }
+    }
+
+    private fun saveImageToolbarPosition() {
+        val layout = imageToolbarParams ?: return
+        runtimePrefs.edit().putInt(KEY_IMAGE_TOOLBAR_X, layout.x).putInt(KEY_IMAGE_TOOLBAR_Y, layout.y).apply()
+    }
+
+    private fun snapImageToolbarToEdge() {
+        val view = imageToolbar ?: return
+        val layout = imageToolbarParams ?: return
+        val space = screenSpace()
+        if (!space.valid()) return
+        val midX = space.leftPx + space.usableWidth / 2
+        val targetX = if (layout.x + view.width / 2 < midX) space.leftPx
+        else maxOf(space.leftPx, space.rightPx - view.width)
+        if (layout.x != targetX) {
+            layout.x = targetX
+            runCatching { windows.updateViewLayout(view, layout) }.onFailure { closeImageToolbar() }
+        }
+        saveImageToolbarPosition()
     }
 
     private fun moveImageToolbar(dx: Float, dy: Float) {
@@ -535,31 +614,41 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         imageToolbar?.visibility = if (imageSampling || imageCrop != null) View.INVISIBLE else View.VISIBLE
     }
 
-    private fun requestOverlayCapture(purpose: ImagePurpose) {
-        if (ImageCaptureService.state.value.mode != ImageMode.IDLE || imageCrop != null) return
+    internal fun cancelPendingAutoCrop() {
+        pendingAutoCrop = false
+        sawAutoCropActive = false
+    }
+
+    private fun requestOverlayCapture(purpose: ImagePurpose): Boolean {
+        cancelPendingAutoCrop()
+        if (ImageCaptureService.state.value.mode != ImageMode.IDLE || imageCrop != null) return false
         val images = (application as FunnyToolApp).images
         val stored = images.state.value
-        if (images.importing || !stored.ready) { ImageCaptureService.report(stored.error ?: "请等待图像配置加载完成"); return }
+        if (images.importing || !stored.ready) { ImageCaptureService.report(stored.error ?: "请等待图像配置加载完成"); return false }
         val config = stored.config
         if (purpose == ImagePurpose.RUN && !config.options.background) {
-            ImageCaptureService.report("跨应用启动需在图像识别配置中开启后台运行"); return
+            ImageCaptureService.report("跨应用启动需在图像识别配置中开启后台运行"); return false
         }
         if (purpose == ImagePurpose.RUN && config.selectedTemplates.none { it.enabled }) {
-            ImageCaptureService.report("当前图像组没有启用模板"); return
+            ImageCaptureService.report("当前图像组没有启用模板"); return false
         }
         if (purpose == ImagePurpose.CROP && config.templates.size >= MAX_IMAGE_TEMPLATES) {
-            ImageCaptureService.report("模板已达上限，请先删除不用的模板"); return
+            ImageCaptureService.report("模板已达上限，请先删除不用的模板"); return false
         }
         if (purpose == ImagePurpose.CROP && state.value.mode == RunMode.EDITING) {
-            ImageCaptureService.report("请先结束串行悬浮编辑"); return
+            ImageCaptureService.report("请先结束串行悬浮编辑"); return false
         }
         ImageCaptureService.clearPreview()
-        if (ImageCaptureService.needsConsent(this, config.options, config.selectedGroup, purpose)) {
+        return if (ImageCaptureService.needsConsent(this, config.options, config.selectedGroup, purpose)) {
             val intent = Intent(this, ImageOverlayConsentActivity::class.java)
                 .setAction(if (purpose == ImagePurpose.RUN) "opencv_run" else "opencv_crop")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { startActivity(intent) }.onFailure {
+            runCatching {
+                startActivity(intent)
+                true
+            }.getOrElse {
                 ImageCaptureService.report("无法打开屏幕共享授权：${it.message}")
+                false
             }
         } else {
             ImageCaptureService.startDirect(
@@ -568,6 +657,16 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
                 options = config.options,
                 groupId = config.selectedGroupId,
             )
+            true
+        }
+    }
+
+    private fun retakeImageCrop() {
+        if (cropSaving) return
+        closeImageCrop()
+        if (requestOverlayCapture(ImagePurpose.CROP)) {
+            pendingAutoCrop = true
+            sawAutoCropActive = false
         }
     }
 
@@ -577,13 +676,21 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         if (state.value.mode in listOf(RunMode.EDITING, RunMode.RUNNING) || inFlight || imageInFlight) {
             ImageCaptureService.report("请先暂停串行任务或退出悬浮编辑，再框选模板"); return
         }
-        val groupId = (application as FunnyToolApp).images.state.value.config.selectedGroupId
+        val selectedGroup = (application as FunnyToolApp).images.state.value.config.selectedGroup
+        val groupId = selectedGroup.id
         cropMessage = null
         val layout = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
         layout.title = "FunnyTool image crop"
         val view = composeWindow().apply {
             setContent { FunnyTheme {
-                ImageOverlayCrop(preview, cropMessage, cropSaving, ::closeImageCrop) { bitmap -> saveImageCrop(groupId, bitmap) }
+                ImageOverlayCrop(
+                    preview = preview,
+                    groupName = selectedGroup.name,
+                    message = cropMessage,
+                    saving = cropSaving,
+                    retake = ::retakeImageCrop,
+                    close = ::closeImageCrop,
+                ) { bitmap -> saveImageCrop(groupId, bitmap) }
             } }
         }
         imageCrop = view
@@ -622,6 +729,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
     }
 
     internal fun closeImageToolbar() {
+        cancelPendingAutoCrop()
         closeImageCrop()
         imageToolbar?.let { runCatching { windows.removeViewImmediate(it) } }
         imageToolbar = null

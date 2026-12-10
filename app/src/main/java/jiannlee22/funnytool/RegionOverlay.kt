@@ -1,6 +1,7 @@
 package jiannlee22.funnytool
 
 import android.graphics.Paint
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,11 +14,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -26,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,8 +53,58 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+@Composable
+internal fun OverlayStatusDot(color: Color) {
+    Box(
+        Modifier
+            .size(8.dp)
+            .background(color, CircleShape),
+    )
+}
+
+@Composable
+internal fun CollapsedToolbarCapsule(
+    dotColor: Color,
+    label: String,
+    contentDesc: String,
+    dragModifier: Modifier,
+    onExpand: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+        shadowElevation = 6.dp,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = dragModifier
+                .clickable(onClick = onExpand)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+                .semantics { contentDescription = contentDesc },
+        ) {
+            OverlayStatusDot(dotColor)
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                "▸",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
 
 @Composable
 fun OverlayToolbar(
@@ -58,12 +113,22 @@ fun OverlayToolbar(
     onCollapsedChange: (Boolean) -> Unit = {},
     move: (Float, Float) -> Unit,
     onMoveEnd: () -> Unit = {},
+    onSnapEdge: () -> Unit = {},
 ) {
     val runtime by TapAccessibilityService.state.collectAsStateWithLifecycle()
     var collapsed by remember(initialCollapsed) { mutableStateOf(initialCollapsed) }
+    var showPresets by remember { mutableStateOf(false) }
     val latestMove by rememberUpdatedState(move)
     val latestOnMoveEnd by rememberUpdatedState(onMoveEnd)
     val latestOnCollapsedChange by rememberUpdatedState(onCollapsedChange)
+    val latestOnSnapEdge by rememberUpdatedState(onSnapEdge)
+    val latestCount by rememberUpdatedState(runtime.targetTriggerCount)
+    val dotColor = when (runtime.mode) {
+        RunMode.RUNNING -> Color(0xFF5BE6BC)
+        RunMode.PAUSED -> Color(0xFFFFD166)
+        RunMode.EDITING -> Color(0xFF7CC6FE)
+        RunMode.IDLE -> Color(0xFFAFBAC8)
+    }
     val drag = Modifier.pointerInput(Unit) {
         detectDragGestures(
             onDragEnd = { latestOnMoveEnd() },
@@ -74,63 +139,61 @@ fun OverlayToolbar(
         }
     }
     if (collapsed && runtime.mode != RunMode.EDITING) {
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
-            shadowElevation = 6.dp,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = drag
-                    .clickable {
-                        collapsed = false
-                        latestOnCollapsedChange(false)
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                    .semantics { contentDescription = "展开悬浮窗" },
-            ) {
-                Text(
-                    "${runtime.completed}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    " ▸",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+        CollapsedToolbarCapsule(
+            dotColor = dotColor,
+            label = "${runtime.completed}",
+            contentDesc = "展开悬浮窗",
+            dragModifier = drag,
+            onExpand = {
+                collapsed = false
+                latestOnCollapsedChange(false)
+            },
+        )
     } else {
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
             contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
             shadowElevation = 6.dp,
-            modifier = Modifier.sizeIn(maxWidth = 172.dp),
+            modifier = Modifier.sizeIn(maxWidth = 196.dp),
         ) {
             Column(
-                drag.padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                drag.padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    OverlayStatusDot(dotColor)
                     Text(
                         "${runtime.completed}/${runtime.targetTriggerCount} 次",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                    Spacer(Modifier.weight(1f))
                     if (runtime.mode != RunMode.EDITING) {
-                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "⇤",
+                            modifier = Modifier
+                                .clickable { latestOnSnapEdge() }
+                                .padding(horizontal = 5.dp, vertical = 3.dp)
+                                .semantics { contentDescription = "贴边停靠" },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Text(
                             "▾",
                             modifier = Modifier
                                 .clickable {
+                                    showPresets = false
                                     collapsed = true
                                     latestOnCollapsedChange(true)
                                 }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
                                 .semantics { contentDescription = "折叠悬浮窗" },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -150,19 +213,49 @@ fun OverlayToolbar(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text("次数", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        CompactToolbarChip("−", enabled = runtime.targetTriggerCount > 1) {
-                            TapAccessibilityService.setTargetTriggerCount(runtime.targetTriggerCount - 1)
+                        RepeatStepChip("−", enabled = runtime.targetTriggerCount > 1) { step ->
+                            val next = (latestCount - step).coerceAtLeast(1L)
+                            TapAccessibilityService.setTargetTriggerCount(next)
                         }
-                        Text(
-                            "${runtime.targetTriggerCount}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        CompactToolbarChip("＋", enabled = runtime.targetTriggerCount < Long.MAX_VALUE) {
-                            TapAccessibilityService.setTargetTriggerCount(runtime.targetTriggerCount + 1)
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (showPresets) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                            else MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clickable { showPresets = !showPresets }
+                                .semantics { contentDescription = "切换快捷次数预设" },
+                        ) {
+                            Box(Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    "${runtime.targetTriggerCount}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                        RepeatStepChip("＋", enabled = runtime.targetTriggerCount < Long.MAX_VALUE) { step ->
+                            val next = if (latestCount > Long.MAX_VALUE - step) Long.MAX_VALUE else latestCount + step
+                            TapAccessibilityService.setTargetTriggerCount(next)
                         }
                     }
+                    if (showPresets) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(1L, 5L, 10L, 50L, 100L).forEach { preset ->
+                                CompactToolbarChip(
+                                    label = "$preset",
+                                    primary = runtime.targetTriggerCount == preset,
+                                    compact = true,
+                                ) {
+                                    TapAccessibilityService.setTargetTriggerCount(preset)
+                                    showPresets = false
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    showPresets = false
                 }
                 if (runtime.mode == RunMode.EDITING) {
                     CompactToolbarChip("＋ 新增节点", enabled = service.canAddEditorRegion(), onClick = service::addEditorRegion)
@@ -192,10 +285,61 @@ fun OverlayToolbar(
 }
 
 @Composable
+private fun RepeatStepChip(
+    label: String,
+    enabled: Boolean,
+    onStep: (Long) -> Unit,
+) {
+    val latestOnStep by rememberUpdatedState(onStep)
+    val coroutineScope = rememberCoroutineScope()
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = if (enabled) MaterialTheme.colorScheme.surfaceContainer
+        else MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.45f),
+        modifier = Modifier
+            .height(30.dp)
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectTapGestures(
+                    onPress = {
+                        var repeated = false
+                        val job = coroutineScope.launch {
+                            delay(360L)
+                            repeated = true
+                            var step = 1L
+                            var ticks = 0
+                            while (isActive) {
+                                latestOnStep(step)
+                                ticks++
+                                if (ticks >= 10) step = 5L
+                                delay(75L)
+                            }
+                        }
+                        tryAwaitRelease()
+                        job.cancel()
+                        if (!repeated) latestOnStep(1L)
+                    },
+                )
+            },
+    ) {
+        Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            )
+        }
+    }
+}
+
+@Composable
 internal fun CompactToolbarChip(
     label: String,
     primary: Boolean = false,
     enabled: Boolean = true,
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     Surface(
@@ -206,10 +350,10 @@ internal fun CompactToolbarChip(
             else -> MaterialTheme.colorScheme.surfaceContainer
         },
         modifier = Modifier
-            .height(26.dp)
+            .height(if (compact) 26.dp else 32.dp)
             .clickable(enabled = enabled, onClick = onClick),
     ) {
-        Box(Modifier.padding(horizontal = 9.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.padding(horizontal = if (compact) 6.dp else 10.dp), contentAlignment = Alignment.Center) {
             Text(
                 label,
                 style = MaterialTheme.typography.labelSmall,

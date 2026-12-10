@@ -1,62 +1,176 @@
 #define _GNU_SOURCE
+#include "matcher.h"
 #include <android/bitmap.h>
 #include <jni.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
-#define CHANNELS 3
-#define GRID 8
-#define SAMPLES (GRID * GRID + 2 * CHANNELS)
-#define SHORTLIST 4
-#define EXACT_WORK 24000000
-#define TILES (GRID * GRID)
-#define MAX_WORKERS 3
-#define SAMPLES_PER_WORKER 12000000
-#define MAX_PIXELS (32u * 1024 * 1024)
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define USE_NEON 1
+#else
+#define USE_NEON 0
+#endif
 
-typedef struct {
-    int w, h, c;
-    bool black, flat;
-    uint8_t px[];
-} Image;
+static atomic_uint_fast64_t next_seq_id = 1;
 
-typedef struct {
-    int64_t sum[CHANNELS], square, dot;
-} Stats;
+static int min_i(int a, int b) { return a < b ? a : b; }
+static int max_i(int a, int b) { return a > b ? a : b; }
 
-typedef struct { int x, y; double score; } Peak;
-typedef struct { int x, y; } Point;
-
-static int64_t millis(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t) t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
-static Image *allocate(int w, int h, int c) {
+static Image *allocate_img(int w, int h, int c, int origin_x, int origin_y) {
     if (w <= 0 || h <= 0 || (uint64_t) w * h > MAX_PIXELS) return NULL;
     Image *image = malloc(sizeof(*image) + (size_t) w * h * c);
-    if (image) *image = (Image) {.w = w, .h = h, .c = c};
+    if (image) {
+        *image = (Image) {
+            .w = w, .h = h, .c = c,
+            .origin_x = origin_x, .origin_y = origin_y,
+            .seq_id = atomic_fetch_add_explicit(&next_seq_id, 1, memory_order_relaxed),
+        };
+    }
     return image;
 }
-
-static const uint8_t *pixel(const Image *image, int x, int y) {
-    return image->px + ((size_t) y * image->w + x) * image->c;
-}
-
-static int min(int a, int b) { return a < b ? a : b; }
 
 static jlong fail(JNIEnv *env, const char *message) {
     jclass type = (*env)->FindClass(env, "java/lang/IllegalStateException");
     if (type) (*env)->ThrowNew(env, type, message);
     return 0;
+}
+
+static void convert_rgba_row(const uint8_t *p, int pixel_stride, int width, bool color,
+                             uint8_t *out, int64_t sum[CHANNELS], int64_t sq[CHANNELS]) {
+    int x = 0;
+#if USE_NEON
+    if (pixel_stride == 4) {
+        if (!color) {
+            const uint16x4_t w_r = vdup_n_u16(4899);
+            const uint16x4_t w_g = vdup_n_u16(9617);
+            const uint16x4_t w_b = vdup_n_u16(1868);
+            const uint32x4_t bias = vdupq_n_u32(8192);
+            uint32x4_t v_sum = vdupq_n_u32(0);
+            uint32x4_t v_sq = vdupq_n_u32(0);
+            for (; x + 16 <= width; x += 16, p += 64, out += 16) {
+                uint8x16x4_t rgba = vld4q_u8(p);
+                uint16x8_t r_lo = vmovl_u8(vget_low_u8(rgba.val[0]));
+                uint16x8_t r_hi = vmovl_u8(vget_high_u8(rgba.val[0]));
+                uint16x8_t g_lo = vmovl_u8(vget_low_u8(rgba.val[1]));
+                uint16x8_t g_hi = vmovl_u8(vget_high_u8(rgba.val[1]));
+                uint16x8_t b_lo = vmovl_u8(vget_low_u8(rgba.val[2]));
+                uint16x8_t b_hi = vmovl_u8(vget_high_u8(rgba.val[2]));
+
+                uint32x4_t y0 = vmlal_u16(bias, vget_low_u16(r_lo), w_r);
+                y0 = vmlal_u16(y0, vget_low_u16(g_lo), w_g);
+                y0 = vmlal_u16(y0, vget_low_u16(b_lo), w_b);
+                uint32x4_t y1 = vmlal_u16(bias, vget_high_u16(r_lo), w_r);
+                y1 = vmlal_u16(y1, vget_high_u16(g_lo), w_g);
+                y1 = vmlal_u16(y1, vget_high_u16(b_lo), w_b);
+                uint32x4_t y2 = vmlal_u16(bias, vget_low_u16(r_hi), w_r);
+                y2 = vmlal_u16(y2, vget_low_u16(g_hi), w_g);
+                y2 = vmlal_u16(y2, vget_low_u16(b_hi), w_b);
+                uint32x4_t y3 = vmlal_u16(bias, vget_high_u16(r_hi), w_r);
+                y3 = vmlal_u16(y3, vget_high_u16(g_hi), w_g);
+                y3 = vmlal_u16(y3, vget_high_u16(b_hi), w_b);
+
+                uint16x8_t luma_lo = vcombine_u16(vshrn_n_u32(y0, 14), vshrn_n_u32(y1, 14));
+                uint16x8_t luma_hi = vcombine_u16(vshrn_n_u32(y2, 14), vshrn_n_u32(y3, 14));
+                uint8x16_t luma = vcombine_u8(vmovn_u16(luma_lo), vmovn_u16(luma_hi));
+                vst1q_u8(out, luma);
+
+                v_sum = vpadalq_u16(v_sum, luma_lo);
+                v_sum = vpadalq_u16(v_sum, luma_hi);
+                v_sq = vmlal_u16(v_sq, vget_low_u16(luma_lo), vget_low_u16(luma_lo));
+                v_sq = vmlal_u16(v_sq, vget_high_u16(luma_lo), vget_high_u16(luma_lo));
+                v_sq = vmlal_u16(v_sq, vget_low_u16(luma_hi), vget_low_u16(luma_hi));
+                v_sq = vmlal_u16(v_sq, vget_high_u16(luma_hi), vget_high_u16(luma_hi));
+            }
+            uint32_t tmp[4];
+            vst1q_u32(tmp, v_sum);
+            sum[0] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            vst1q_u32(tmp, v_sq);
+            sq[0] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        } else {
+            uint32x4_t s0 = vdupq_n_u32(0), s1 = vdupq_n_u32(0), s2 = vdupq_n_u32(0);
+            uint32x4_t q0 = vdupq_n_u32(0), q1 = vdupq_n_u32(0), q2 = vdupq_n_u32(0);
+            for (; x + 16 <= width; x += 16, p += 64, out += 48) {
+                uint8x16x4_t rgba = vld4q_u8(p);
+                uint8x16x3_t rgb = {{rgba.val[0], rgba.val[1], rgba.val[2]}};
+                vst3q_u8(out, rgb);
+                for (int c = 0; c < 3; ++c) {
+                    uint16x8_t lo = vmovl_u8(vget_low_u8(rgb.val[c]));
+                    uint16x8_t hi = vmovl_u8(vget_high_u8(rgb.val[c]));
+                    uint32x4_t *vs = c == 0 ? &s0 : (c == 1 ? &s1 : &s2);
+                    uint32x4_t *vq = c == 0 ? &q0 : (c == 1 ? &q1 : &q2);
+                    *vs = vpadalq_u16(*vs, lo);
+                    *vs = vpadalq_u16(*vs, hi);
+                    *vq = vmlal_u16(*vq, vget_low_u16(lo), vget_low_u16(lo));
+                    *vq = vmlal_u16(*vq, vget_high_u16(lo), vget_high_u16(lo));
+                    *vq = vmlal_u16(*vq, vget_low_u16(hi), vget_low_u16(hi));
+                    *vq = vmlal_u16(*vq, vget_high_u16(hi), vget_high_u16(hi));
+                }
+            }
+            uint32_t tmp[4];
+            vst1q_u32(tmp, s0); sum[0] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            vst1q_u32(tmp, s1); sum[1] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            vst1q_u32(tmp, s2); sum[2] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            vst1q_u32(tmp, q0); sq[0] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            vst1q_u32(tmp, q1); sq[1] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            vst1q_u32(tmp, q2); sq[2] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        }
+    }
+#endif
+    for (; x < width; ++x, p += pixel_stride) {
+        if (color) {
+            for (int c = 0; c < 3; ++c) {
+                int v = p[c];
+                *out++ = (uint8_t) v;
+                sum[c] += v;
+                sq[c] += v * v;
+            }
+        } else {
+            int v = (4899 * p[0] + 9617 * p[1] + 1868 * p[2] + 8192) >> 14;
+            *out++ = (uint8_t) v;
+            sum[0] += v;
+            sq[0] += v * v;
+        }
+    }
+}
+
+static void finalize_stats(Image *image, const int64_t sum[CHANNELS], const int64_t sq[CHANNELS]) {
+    const int64_t n = (int64_t) image->w * image->h;
+    image->black = image->flat = true;
+    for (int c = 0; c < image->c; ++c) {
+        double mean = (double) sum[c] / n;
+        image->flat &= (double) sq[c] / n - mean * mean < 1.0;
+        image->black &= sum[c] == 0;
+    }
+}
+
+static jlong create_from_rgba_memory(JNIEnv *env, const uint8_t *base, int full_w, int full_h,
+                                     int pixel_stride, int row_stride,
+                                     int roi_l, int roi_t, int roi_r, int roi_b, jboolean color) {
+    if (roi_l < 0 || roi_t < 0 || roi_r > full_w || roi_b > full_h ||
+        roi_r <= roi_l || roi_b <= roi_t || pixel_stride < 4) {
+        return fail(env, "Invalid ROI or pixel stride");
+    }
+    int w = roi_r - roi_l;
+    int h = roi_b - roi_t;
+    Image *image = allocate_img(w, h, color ? 3 : 1, roi_l, roi_t);
+    if (!image) return fail(env, "Not enough memory for matcher pixels");
+
+    int64_t sum[CHANNELS] = {0}, sq[CHANNELS] = {0};
+    uint8_t *out = image->px;
+    const size_t row_out_stride = (size_t) w * image->c;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *p = base + (size_t) (roi_t + y) * (size_t) row_stride +
+                           (size_t) roi_l * (size_t) pixel_stride;
+        convert_rgba_row(p, pixel_stride, w, color != 0, out, sum, sq);
+        out += row_out_stride;
+    }
+    finalize_stats(image, sum, sq);
+    return (jlong) (intptr_t) image;
 }
 
 JNIEXPORT jlong JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_create(
@@ -65,44 +179,57 @@ JNIEXPORT jlong JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_create(
     AndroidBitmapInfo info;
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
         info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.stride < 4ull * info.width ||
-        (uint64_t) info.width * info.height > MAX_PIXELS) return fail(env, "Unsupported bitmap format or size");
-    Image *image = allocate((int) info.width, (int) info.height, color ? 3 : 1);
-    if (!image) return fail(env, "Not enough memory for matcher pixels");
+        (uint64_t) info.width * info.height > MAX_PIXELS) {
+        return fail(env, "Unsupported bitmap format or size");
+    }
     void *data;
     if (AndroidBitmap_lockPixels(env, bitmap, &data) != ANDROID_BITMAP_RESULT_SUCCESS) {
-        free(image);
         return fail(env, "Cannot read bitmap pixels");
     }
-    int64_t sum[CHANNELS] = {0}, sq[CHANNELS] = {0};
-    uint8_t *out = image->px;
-    for (int y = 0; y < image->h; ++y) {
-        const uint8_t *p = (const uint8_t *) data + (size_t) y * info.stride;
-        for (int x = 0; x < image->w; ++x, p += 4) {
-            if (color) {
-                for (int c = 0; c < 3; ++c) {
-                    int v = p[c];
-                    *out++ = (uint8_t) v;
-                    sum[c] += v;
-                    sq[c] += v * v;
-                }
-            } else {
-                // BT.601 luminance, rounded to the closest byte.
-                int v = (4899 * p[0] + 9617 * p[1] + 1868 * p[2] + 8192) >> 14;
-                *out++ = (uint8_t) v;
-                sum[0] += v;
-                sq[0] += v * v;
-            }
-        }
-    }
+    jlong handle = create_from_rgba_memory(env, (const uint8_t *) data, (int) info.width, (int) info.height,
+                                           4, (int) info.stride, 0, 0, (int) info.width, (int) info.height, color);
     AndroidBitmap_unlockPixels(env, bitmap);
-    const int64_t n = (int64_t) image->w * image->h;
-    image->black = image->flat = true;
-    for (int c = 0; c < image->c; ++c) {
-        double mean = (double) sum[c] / n;
-        image->flat &= (double) sq[c] / n - mean * mean < 1.0;
-        image->black &= sum[c] == 0;
+    return handle;
+}
+
+JNIEXPORT jlong JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_createRoi(
+        JNIEnv *env, jobject self, jobject bitmap,
+        jint roi_l, jint roi_t, jint roi_r, jint roi_b, jboolean color) {
+    (void) self;
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.stride < 4ull * info.width ||
+        (uint64_t) info.width * info.height > MAX_PIXELS) {
+        return fail(env, "Unsupported bitmap format or size");
     }
-    return (jlong) (intptr_t) image;
+    void *data;
+    if (AndroidBitmap_lockPixels(env, bitmap, &data) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return fail(env, "Cannot read bitmap pixels");
+    }
+    jlong handle = create_from_rgba_memory(env, (const uint8_t *) data, (int) info.width, (int) info.height,
+                                           4, (int) info.stride, roi_l, roi_t, roi_r, roi_b, color);
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return handle;
+}
+
+JNIEXPORT jlong JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_createFromRgba(
+        JNIEnv *env, jobject self, jobject buffer, jint full_w, jint full_h,
+        jint pixel_stride, jint row_stride,
+        jint roi_l, jint roi_t, jint roi_r, jint roi_b, jboolean color) {
+    (void) self;
+    if (!buffer) return fail(env, "Null RGBA buffer");
+    const uint8_t *base = (const uint8_t *) (*env)->GetDirectBufferAddress(env, buffer);
+    jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
+    if (!base || capacity <= 0) return fail(env, "Buffer is not direct");
+    if (roi_r > full_w || roi_b > full_h || roi_l < 0 || roi_t < 0 ||
+        roi_r <= roi_l || roi_b <= roi_t || pixel_stride < 4) {
+        return fail(env, "Invalid ROI");
+    }
+    uint64_t needed = (uint64_t) (roi_b - 1) * (uint64_t) row_stride +
+                      (uint64_t) (roi_r - 1) * (uint64_t) pixel_stride + 4ULL;
+    if ((uint64_t) capacity < needed) return fail(env, "RGBA buffer smaller than expected");
+    return create_from_rgba_memory(env, base, full_w, full_h, pixel_stride, row_stride,
+                                   roi_l, roi_t, roi_r, roi_b, color);
 }
 
 JNIEXPORT void JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_destroy(
@@ -111,8 +238,49 @@ JNIEXPORT void JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_destroy(
     free((Image *) (intptr_t) handle);
 }
 
+JNIEXPORT jboolean JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_sameRegion(
+        JNIEnv *env, jobject self, jlong a_handle, jlong b_handle,
+        jint left, jint top, jint right, jint bottom) {
+    (void) env; (void) self;
+    const Image *a = (const Image *) (intptr_t) a_handle;
+    const Image *b = (const Image *) (intptr_t) b_handle;
+    if (!a || !b || a->c != b->c) return JNI_FALSE;
+    int al = left - a->origin_x, at = top - a->origin_y, ar = right - a->origin_x, ab = bottom - a->origin_y;
+    int bl = left - b->origin_x, bt = top - b->origin_y, br = right - b->origin_x, bb = bottom - b->origin_y;
+    if (al < 0 || at < 0 || ar > a->w || ab > a->h ||
+        bl < 0 || bt < 0 || br > b->w || bb > b->h || ar <= al || ab <= at) {
+        return JNI_FALSE;
+    }
+    int w = ar - al, h = ab - at;
+    int step_x = max_i(1, w / 24);
+    int step_y = max_i(1, h / 24);
+    const int c = a->c;
+    for (int y = 0; y < h; y += step_y) {
+        const uint8_t *pa = pixel(a, al, at + y);
+        const uint8_t *pb = pixel(b, bl, bt + y);
+        for (int x = 0; x < w; x += step_x) {
+            for (int ch = 0; ch < c; ++ch) {
+                int diff = (int) pa[x * c + ch] - (int) pb[x * c + ch];
+                if (diff < -1 || diff > 1) return JNI_FALSE;
+            }
+        }
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jlong JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_gpuCreate(JNIEnv *env, jobject self) {
+    (void) env; (void) self;
+    return (jlong) (intptr_t) gpu_create();
+}
+
+JNIEXPORT void JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_gpuDestroy(
+        JNIEnv *env, jobject self, jlong gpu_handle) {
+    (void) env; (void) self;
+    gpu_destroy((GpuContext *) (intptr_t) gpu_handle);
+}
+
 // Area averaging when shrinking, bilinear interpolation when enlarging.
-static bool resize(const Image *input, Image *out, int64_t deadline) {
+static bool resize_img(const Image *input, Image *out, int64_t deadline) {
     const double sx = (double) input->w / out->w, sy = (double) input->h / out->h;
     for (int y = 0; y < out->h; ++y) {
         if (millis() >= deadline) return false;
@@ -120,9 +288,9 @@ static bool resize(const Image *input, Image *out, int64_t deadline) {
             double v[CHANNELS] = {0};
             if (sx >= 1 && sy >= 1) {
                 double l = x * sx, r = (x + 1) * sx, t = y * sy, b = (y + 1) * sy;
-                for (int iy = (int) t; iy < min((int) ceil(b), input->h); ++iy) {
+                for (int iy = (int) t; iy < min_i((int) ceil(b), input->h); ++iy) {
                     double wy = fmin(iy + 1, b) - fmax(iy, t);
-                    for (int ix = (int) l; ix < min((int) ceil(r), input->w); ++ix) {
+                    for (int ix = (int) l; ix < min_i((int) ceil(r), input->w); ++ix) {
                         double weight = wy * (fmin(ix + 1, r) - fmax(ix, l));
                         const uint8_t *p = pixel(input, ix, iy);
                         for (int c = 0; c < out->c; ++c) v[c] += p[c] * weight;
@@ -131,7 +299,7 @@ static bool resize(const Image *input, Image *out, int64_t deadline) {
                 for (int c = 0; c < out->c; ++c) v[c] /= sx * sy;
             } else {
                 double fx = fmax(0, (x + 0.5) * sx - 0.5), fy = fmax(0, (y + 0.5) * sy - 0.5);
-                int ix = (int) fx, iy = (int) fy, jx = min(ix + 1, input->w - 1), jy = min(iy + 1, input->h - 1);
+                int ix = (int) fx, iy = (int) fy, jx = min_i(ix + 1, input->w - 1), jy = min_i(iy + 1, input->h - 1);
                 fx -= ix; fy -= iy;
                 for (int c = 0; c < out->c; ++c) {
                     v[c] = (1 - fy) * ((1 - fx) * pixel(input, ix, iy)[c] + fx * pixel(input, jx, iy)[c])
@@ -159,9 +327,8 @@ static inline double centered_square(const Stats *s, int c, double inv_n) {
     return energy;
 }
 
-static inline double score(const Stats *s, const Stats *t, int c, double inv_n, double variance, bool flat, bool coarse) {
+static inline double score_stats(const Stats *s, const Stats *t, int c, double inv_n, double variance, bool flat, bool coarse) {
     if (flat) {
-        // Squared error suffices for coarse ranking; report normalized RMSE only for full pixels.
         double error = (double) (s->square + t->square - 2 * s->dot);
         return coarse ? -error : 1.0 - sqrt(error * inv_n / c) / 255.0;
     }
@@ -169,28 +336,85 @@ static inline double score(const Stats *s, const Stats *t, int c, double inv_n, 
     if (energy <= 1e-6 || variance <= 1e-6) return 0;
     double covariance = (double) s->dot;
     for (int i = 0; i < c; ++i) covariance -= (double) s->sum[i] * t->sum[i] * inv_n;
-    // Signed squared correlation preserves ranking while avoiding sqrt for every coarse window.
     double square = covariance * covariance / (energy * variance);
     if (coarse) return covariance < 0 ? -square : square;
     if (square >= 1.0 - 1e-12) return covariance < 0 ? -1.0 : 1.0;
     return covariance < 0 ? -sqrt(square) : sqrt(square);
 }
 
-static void keep_peak(Peak *best, Peak next) {
-    if (next.score > best->score ||
-        (next.score == best->score && (next.y < best->y || (next.y == best->y && next.x < best->x))))
-        *best = next;
+static inline void measure_row(Stats *s, const uint8_t *p, const uint8_t *q, int w, int c) {
+    int i = 0;
+#if USE_NEON
+    if (c == 1) {
+        uint32x4_t v_sum = vdupq_n_u32(0), v_sq = vdupq_n_u32(0), v_dot = vdupq_n_u32(0);
+        for (; i + 16 <= w; i += 16) {
+            uint8x16_t vp = vld1q_u8(p + i);
+            uint8x16_t vq = vld1q_u8(q + i);
+            uint16x8_t p_lo = vmovl_u8(vget_low_u8(vp));
+            uint16x8_t p_hi = vmovl_u8(vget_high_u8(vp));
+            uint16x8_t q_lo = vmovl_u8(vget_low_u8(vq));
+            uint16x8_t q_hi = vmovl_u8(vget_high_u8(vq));
+            v_sum = vpadalq_u16(v_sum, p_lo);
+            v_sum = vpadalq_u16(v_sum, p_hi);
+            v_sq = vmlal_u16(v_sq, vget_low_u16(p_lo), vget_low_u16(p_lo));
+            v_sq = vmlal_u16(v_sq, vget_high_u16(p_lo), vget_high_u16(p_lo));
+            v_sq = vmlal_u16(v_sq, vget_low_u16(p_hi), vget_low_u16(p_hi));
+            v_sq = vmlal_u16(v_sq, vget_high_u16(p_hi), vget_high_u16(p_hi));
+            v_dot = vmlal_u16(v_dot, vget_low_u16(p_lo), vget_low_u16(q_lo));
+            v_dot = vmlal_u16(v_dot, vget_high_u16(p_lo), vget_high_u16(q_lo));
+            v_dot = vmlal_u16(v_dot, vget_low_u16(p_hi), vget_low_u16(q_hi));
+            v_dot = vmlal_u16(v_dot, vget_high_u16(p_hi), vget_high_u16(q_hi));
+        }
+        uint32_t tmp[4];
+        vst1q_u32(tmp, v_sum); s->sum[0] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        vst1q_u32(tmp, v_sq);  s->square += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        vst1q_u32(tmp, v_dot); s->dot += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    } else {
+        uint32x4_t s0 = vdupq_n_u32(0), s1 = vdupq_n_u32(0), s2 = vdupq_n_u32(0);
+        uint32x4_t v_sq = vdupq_n_u32(0), v_dot = vdupq_n_u32(0);
+        for (; i + 16 <= w; i += 16) {
+            uint8x16x3_t vp = vld3q_u8(p + i * 3);
+            uint8x16x3_t vq = vld3q_u8(q + i * 3);
+            for (int ch = 0; ch < 3; ++ch) {
+                uint16x8_t p_lo = vmovl_u8(vget_low_u8(vp.val[ch]));
+                uint16x8_t p_hi = vmovl_u8(vget_high_u8(vp.val[ch]));
+                uint16x8_t q_lo = vmovl_u8(vget_low_u8(vq.val[ch]));
+                uint16x8_t q_hi = vmovl_u8(vget_high_u8(vq.val[ch]));
+                uint32x4_t *vs = ch == 0 ? &s0 : (ch == 1 ? &s1 : &s2);
+                *vs = vpadalq_u16(*vs, p_lo);
+                *vs = vpadalq_u16(*vs, p_hi);
+                v_sq = vmlal_u16(v_sq, vget_low_u16(p_lo), vget_low_u16(p_lo));
+                v_sq = vmlal_u16(v_sq, vget_high_u16(p_lo), vget_high_u16(p_lo));
+                v_sq = vmlal_u16(v_sq, vget_low_u16(p_hi), vget_low_u16(p_hi));
+                v_sq = vmlal_u16(v_sq, vget_high_u16(p_hi), vget_high_u16(p_hi));
+                v_dot = vmlal_u16(v_dot, vget_low_u16(p_lo), vget_low_u16(q_lo));
+                v_dot = vmlal_u16(v_dot, vget_high_u16(p_lo), vget_high_u16(q_lo));
+                v_dot = vmlal_u16(v_dot, vget_low_u16(p_hi), vget_low_u16(q_hi));
+                v_dot = vmlal_u16(v_dot, vget_high_u16(p_hi), vget_high_u16(q_hi));
+            }
+        }
+        uint32_t tmp[4];
+        vst1q_u32(tmp, s0); s->sum[0] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        vst1q_u32(tmp, s1); s->sum[1] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        vst1q_u32(tmp, s2); s->sum[2] += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        vst1q_u32(tmp, v_sq);  s->square += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        vst1q_u32(tmp, v_dot); s->dot += (int64_t) tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    }
+#endif
+    p += (size_t) i * c;
+    q += (size_t) i * c;
+    for (; i < w; ++i, p += c, q += c) measure(s, p, q, c);
 }
 
-static bool verify(const Image *src, const Image *target, int x, int y, const Stats *stats,
-                   double inv_n, double variance, bool flat, int64_t deadline, Peak *peak) {
+bool matcher_verify(const Image *src, const Image *target, int x, int y, const Stats *stats,
+                    double inv_n, double variance, bool flat, int64_t deadline, Peak *peak) {
     Stats s = {0};
     for (int j = 0; j < target->h; ++j) {
         if ((j & 31) == 0 && millis() >= deadline) return false;
         const uint8_t *p = pixel(src, x, y + j), *q = pixel(target, 0, j);
-        for (int i = 0; i < target->w; ++i, p += src->c, q += src->c) measure(&s, p, q, src->c);
+        measure_row(&s, p, q, target->w, src->c);
     }
-    double value = score(&s, stats, src->c, inv_n, variance, flat, false);
+    double value = score_stats(&s, stats, src->c, inv_n, variance, flat, false);
     keep_peak(peak, (Peak) {x, y, value});
     return true;
 }
@@ -228,24 +452,23 @@ static bool search_tile(CoarseSearch *work, int tile) {
         for (int x = x0; x < x1; ++x) {
             const uint8_t *p = pixel(work->src, x, y);
             Stats s = {0};
-            // Separate the hot loops so the compiler sees a fixed channel count.
             if (c == 1) {
                 for (int i = 0; i < work->count; ++i) measure(&s, p + work->offsets[i], work->values[i], 1);
             } else {
                 for (int i = 0; i < work->count; ++i) measure(&s, p + work->offsets[i], work->values[i], 3);
             }
-            const double value = score(&s, &work->sampled, c, work->sample_inv, work->sample_variance, work->flat, true);
+            const double value = score_stats(&s, &work->sampled, c, work->sample_inv, work->sample_variance, work->flat, true);
             if (value <= candidates[SHORTLIST - 1].score) continue;
             int k = SHORTLIST - 1;
-            while (k > 0 && value > candidates[k-1].score) { candidates[k] = candidates[k-1]; --k; }
+            while (k > 0 && value > candidates[k - 1].score) { candidates[k] = candidates[k - 1]; --k; }
             candidates[k] = (Peak) {x, y, value};
         }
     }
     Peak peak = {.score = -INFINITY};
     for (int k = 0; k < SHORTLIST && isfinite(candidates[k].score); ++k) {
         if (skip_tile(work, tile) ||
-            !verify(work->src, work->target, candidates[k].x, candidates[k].y, &work->full,
-                    work->inv_n, work->variance, work->flat, work->deadline, &peak)) return false;
+            !matcher_verify(work->src, work->target, candidates[k].x, candidates[k].y, &work->full,
+                            work->inv_n, work->variance, work->flat, work->deadline, &peak)) return false;
         if (peak.score >= 1) break;
     }
     work->peaks[tile] = peak;
@@ -258,7 +481,6 @@ static void *search_tiles(void *arg) {
         int tile = atomic_fetch_add_explicit(&work->next_tile, 1, memory_order_relaxed);
         if (skip_tile(work, tile) || !search_tile(work, tile)) return NULL;
         if (work->peaks[tile].score >= 1) {
-            // Skip only later tiles. The earliest perfect tile still wins, regardless of scheduling.
             int last = atomic_load_explicit(&work->last_tile, memory_order_relaxed);
             while (tile < last && !atomic_compare_exchange_weak_explicit(&work->last_tile, &last, tile,
                     memory_order_relaxed, memory_order_relaxed)) {}
@@ -273,99 +495,269 @@ static int search_coarse(CoarseSearch *work, Peak *peak) {
     if (samples >= 2 * SAMPLES_PER_WORKER) {
         cpu_set_t cpus;
         if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0)
-            workers = min(min(CPU_COUNT(&cpus), MAX_WORKERS), (int) (samples / SAMPLES_PER_WORKER));
+            workers = min_i(min_i(CPU_COUNT(&cpus), MAX_WORKERS), (int) (samples / SAMPLES_PER_WORKER));
     }
     pthread_t helpers[MAX_WORKERS - 1];
     int started = 0;
-    // Helpers inherit the recognition thread's background scheduling. On creation failure, the
-    // caller and any already-started helpers still cover the same queue and deadline.
     while (started + 1 < workers && pthread_create(&helpers[started], NULL, search_tiles, work) == 0) ++started;
     search_tiles(work);
     for (int i = 0; i < started; ++i) pthread_join(helpers[i], NULL);
     if (millis() >= work->deadline) return -1;
     const int last = atomic_load_explicit(&work->last_tile, memory_order_relaxed);
+    peak->score = -INFINITY;
     for (int tile = 0; tile <= last; ++tile) keep_peak(peak, work->peaks[tile]);
     return 1;
 }
 
-static int search(const Image *src, const Image *target, int left, int top, int right, int bottom,
-                  bool flat, int64_t deadline, Peak *peak) {
+static Image *downsample_2x(const Image *src, int left, int top, int w, int h) {
+    int dw = w / 2, dh = h / 2;
+    if (dw < 2 || dh < 2) return NULL;
+    Image *out = allocate_img(dw, dh, src->c, 0, 0);
+    if (!out) return NULL;
+    const int c = src->c;
+    for (int y = 0; y < dh; ++y) {
+        const uint8_t *r0 = pixel(src, left, top + y * 2);
+        const uint8_t *r1 = pixel(src, left, top + y * 2 + 1);
+        uint8_t *dst = out->px + (size_t) y * dw * c;
+        for (int x = 0; x < dw; ++x) {
+            const uint8_t *p0 = r0 + (size_t) x * 2 * c;
+            const uint8_t *p1 = r1 + (size_t) x * 2 * c;
+            for (int ch = 0; ch < c; ++ch) {
+                dst[x * c + ch] = (uint8_t) ((p0[ch] + p0[c + ch] + p1[ch] + p1[c + ch] + 2) >> 2);
+            }
+        }
+    }
+    return out;
+}
+
+static void build_samples(const Image *src, const Image *target, const Point extrema[2 * CHANNELS],
+                          Point points[SAMPLES], int *count, CoarseSearch *work) {
+    int n = 0, nx = min_i(GRID, target->w), ny = min_i(GRID, target->h);
+    for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) {
+        add_sample(points, &n, (Point) {(2 * x + 1) * target->w / (2 * nx), (2 * y + 1) * target->h / (2 * ny)});
+    }
+    for (int i = 0; i < 2 * target->c; ++i) add_sample(points, &n, extrema[i]);
+    *count = n;
+    work->count = n;
+    work->sample_inv = 1.0 / n;
+    memset(&work->sampled, 0, sizeof(work->sampled));
+    for (int i = 0; i < n; ++i) {
+        const uint8_t *p = pixel(target, points[i].x, points[i].y);
+        memcpy(work->values[i], p, (size_t) target->c);
+        work->offsets[i] = ((size_t) points[i].y * src->w + points[i].x) * target->c;
+        measure(&work->sampled, p, p, target->c);
+    }
+    work->sample_variance = centered_square(&work->sampled, target->c, work->sample_inv);
+}
+
+static void compute_target_stats(const Image *target, bool need_extrema, Stats *full, Point extrema[2 * CHANNELS]) {
+    memset(full, 0, sizeof(*full));
+    uint8_t lows[CHANNELS] = {255, 255, 255}, highs[CHANNELS] = {0};
+    for (int y = 0; y < target->h; ++y) {
+        const uint8_t *p = pixel(target, 0, y);
+        measure_row(full, p, p, target->w, target->c);
+        if (need_extrema) {
+            for (int x = 0; x < target->w; ++x, p += target->c) {
+                for (int i = 0; i < target->c; ++i) {
+                    if (p[i] < lows[i]) { lows[i] = p[i]; extrema[2 * i] = (Point) {x, y}; }
+                    if (p[i] > highs[i]) { highs[i] = p[i]; extrema[2 * i + 1] = (Point) {x, y}; }
+                }
+            }
+        }
+    }
+}
+
+static int search_pyramid(const Image *src, const Image *target, int left, int top, int w, int h,
+                          const Stats *full, double inv_n, double variance, bool flat,
+                          int64_t deadline, Peak *peak) {
+    int region_w = w + target->w - 1;
+    int region_h = h + target->h - 1;
+    Image *d_src = downsample_2x(src, left, top, region_w, region_h);
+    Image *d_tgt = downsample_2x(target, 0, 0, target->w, target->h);
+    if (!d_src || !d_tgt) {
+        free(d_src);
+        free(d_tgt);
+        return -2;
+    }
+    int dw = d_src->w - d_tgt->w + 1;
+    int dh = d_src->h - d_tgt->h + 1;
+    if (dw <= 0 || dh <= 0) {
+        free(d_src);
+        free(d_tgt);
+        return -2;
+    }
+    Stats d_full;
+    Point d_extrema[2 * CHANNELS] = {{0}};
+    compute_target_stats(d_tgt, true, &d_full, d_extrema);
+    double d_inv_n = 1.0 / ((double) d_tgt->w * d_tgt->h);
+    double d_var = centered_square(&d_full, d_tgt->c, d_inv_n);
+    CoarseSearch work = {
+        .src = d_src, .target = d_tgt, .left = 0, .top = 0, .w = dw, .h = dh,
+        .flat = flat, .deadline = deadline, .full = d_full, .inv_n = d_inv_n, .variance = d_var,
+        .next_tile = 0, .last_tile = TILES - 1,
+    };
+    Point d_points[SAMPLES];
+    int d_count = 0;
+    build_samples(d_src, d_tgt, d_extrema, d_points, &d_count, &work);
+
+    Peak dummy = {.score = -INFINITY};
+    int status = search_coarse(&work, &dummy);
+    if (status == 1) {
+        // Refine top tile candidates in a 3x3 neighborhood at full resolution.
+        Peak best_tiles[16];
+        int n_best = 0;
+        for (int t = 0; t < TILES; ++t) {
+            Peak tp = work.peaks[t];
+            if (!isfinite(tp.score)) continue;
+            if (n_best < 16) {
+                int k = n_best++;
+                while (k > 0 && tp.score > best_tiles[k - 1].score) { best_tiles[k] = best_tiles[k - 1]; --k; }
+                best_tiles[k] = tp;
+            } else if (tp.score > best_tiles[15].score) {
+                int k = 15;
+                while (k > 0 && tp.score > best_tiles[k - 1].score) { best_tiles[k] = best_tiles[k - 1]; --k; }
+                best_tiles[k] = tp;
+            }
+        }
+        peak->score = -INFINITY;
+        for (int k = 0; k < n_best; ++k) {
+            int cx = left + best_tiles[k].x * 2;
+            int cy = top + best_tiles[k].y * 2;
+            int rx0 = max_i(left, cx - 1), rx1 = min_i(left + w - 1, cx + 1);
+            int ry0 = max_i(top, cy - 1), ry1 = min_i(top + h - 1, cy + 1);
+            for (int ry = ry0; ry <= ry1; ++ry) {
+                for (int rx = rx0; rx <= rx1; ++rx) {
+                    if (!matcher_verify(src, target, rx, ry, full, inv_n, variance, flat, deadline, peak)) {
+                        free(d_src);
+                        free(d_tgt);
+                        return -1;
+                    }
+                    if (peak->score >= 1.0) {
+                        free(d_src);
+                        free(d_tgt);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    free(d_src);
+    free(d_tgt);
+    return status;
+}
+
+static int search_cpu(const Image *src, const Image *target, int left, int top, int right, int bottom,
+                      bool flat, int64_t deadline, Peak *peak) {
     const int w = right - left - target->w + 1, h = bottom - top - target->h + 1, c = target->c;
     if (w <= 0 || h <= 0 || src->black) return 0;
     const double inv_n = 1.0 / ((double) target->w * target->h);
     const bool exhaustive = (uint64_t) w * h * target->w * target->h * c <= EXACT_WORK;
-    Stats full = {0};
+    Stats full;
     Point extrema[2 * CHANNELS] = {{0}};
-    uint8_t lows[CHANNELS] = {255, 255, 255}, highs[CHANNELS] = {0};
-    for (int y = 0; y < target->h; ++y) {
-        if ((y & 31) == 0 && millis() >= deadline) return -1;
-        const uint8_t *p = pixel(target, 0, y);
-        for (int x = 0; x < target->w; ++x, p += c) {
-            measure(&full, p, p, c);
-            if (!exhaustive) for (int i = 0; i < c; ++i) {
-                if (p[i] < lows[i]) { lows[i] = p[i]; extrema[2*i] = (Point) {x, y}; }
-                if (p[i] > highs[i]) { highs[i] = p[i]; extrema[2*i+1] = (Point) {x, y}; }
-            }
-        }
-    }
+    compute_target_stats(target, !exhaustive, &full, extrema);
+    if (millis() >= deadline) return -1;
     const double variance = centered_square(&full, c, inv_n);
     peak->score = -INFINITY;
     if (exhaustive) {
         for (int y = top; y < top + h; ++y) for (int x = left; x < left + w; ++x) {
-            if (!verify(src, target, x, y, &full, inv_n, variance, flat, deadline, peak)) return -1;
+            if (!matcher_verify(src, target, x, y, &full, inv_n, variance, flat, deadline, peak)) return -1;
             if (peak->score >= 1) return 1;
         }
         return 1;
     }
 
-    // Score every top-left position using distributed samples. Keep several candidates per
-    // screen tile to keep repeated details in one part of the screen from filling the shortlist.
-    Point points[SAMPLES];
-    int count = 0, nx = min(GRID, target->w), ny = min(GRID, target->h);
-    for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) {
-        add_sample(points, &count, (Point) {(2*x+1)*target->w/(2*nx), (2*y+1)*target->h/(2*ny)});
+    if (w >= 48 && h >= 48 && target->w >= 24 && target->h >= 24) {
+        int p_status = search_pyramid(src, target, left, top, w, h, &full, inv_n, variance, flat, deadline, peak);
+        if (p_status != -2) return p_status;
     }
-    for (int i = 0; i < 2*c; ++i) add_sample(points, &count, extrema[i]);
+
     CoarseSearch work = {
-        .src = src, .target = target, .left = left, .top = top, .w = w, .h = h, .count = count,
+        .src = src, .target = target, .left = left, .top = top, .w = w, .h = h,
         .flat = flat, .deadline = deadline, .full = full, .inv_n = inv_n, .variance = variance,
-        .sample_inv = 1.0 / count, .next_tile = 0, .last_tile = TILES - 1,
+        .next_tile = 0, .last_tile = TILES - 1,
     };
-    for (int i = 0; i < count; ++i) {
-        const uint8_t *p = pixel(target, points[i].x, points[i].y);
-        memcpy(work.values[i], p, (size_t) c);
-        work.offsets[i] = ((size_t) points[i].y * src->w + points[i].x) * c;
-        measure(&work.sampled, p, p, c);
-    }
-    work.sample_variance = centered_square(&work.sampled, c, work.sample_inv);
+    Point points[SAMPLES];
+    int count = 0;
+    build_samples(src, target, extrema, points, &count, &work);
     return search_coarse(&work, peak);
 }
 
+static int search_backend(GpuContext *gpu, int backend_mode, const Image *src, const Image *target,
+                          int left, int top, int right, int bottom, bool flat, int64_t deadline,
+                          Peak *peak, bool *used_gpu) {
+    *used_gpu = false;
+    const int w = right - left - target->w + 1, h = bottom - top - target->h + 1, c = target->c;
+    if (w <= 0 || h <= 0 || src->black) return 0;
+
+    // backend_mode: 0 = AUTO, 1 = GPU, 2 = CPU
+    bool try_gpu = gpu != NULL && (backend_mode == 1 ||
+        (backend_mode == 0 && (uint64_t) w * h * target->w * target->h * c > 2000000ULL));
+    if (try_gpu) {
+        const double inv_n = 1.0 / ((double) target->w * target->h);
+        Stats full;
+        Point extrema[2 * CHANNELS] = {{0}};
+        compute_target_stats(target, true, &full, extrema);
+        if (millis() >= deadline) return -1;
+        const double variance = centered_square(&full, c, inv_n);
+        CoarseSearch work = {.src = src, .target = target};
+        Point points[SAMPLES];
+        int count = 0;
+        build_samples(src, target, extrema, points, &count, &work);
+        int g_status = gpu_search_coarse(gpu, src, target, left, top, w, h, points, count,
+                                         &full, inv_n, variance,
+                                         &work.sampled, work.sample_inv, work.sample_variance,
+                                         flat, deadline, peak);
+        if (g_status != -2) {
+            *used_gpu = true;
+            return g_status;
+        }
+    }
+    return search_cpu(src, target, left, top, right, bottom, flat, deadline, peak);
+}
+
 JNIEXPORT jint JNICALL Java_jiannlee22_funnytool_image_NativeMatcher_find(
-        JNIEnv *env, jobject self, jlong frame, jlong pattern, jint left, jint top, jint right, jint bottom,
+        JNIEnv *env, jobject self, jlong frame, jlong pattern, jlong gpu_handle, jint backend_mode,
+        jint left, jint top, jint right, jint bottom,
         jint width, jint height, jlong budget, jdoubleArray result) {
     (void) self;
-    const Image *src = (const Image *) (intptr_t) frame, *target = (const Image *) (intptr_t) pattern;
-    if (!src || !target || src->black || src->c != target->c || left < 0 || top < 0 ||
-        right > src->w || bottom > src->h || right <= left || bottom <= top ||
-        width < 2 || height < 2 || width > right-left || height > bottom-top) return 0;
+    const Image *src = (const Image *) (intptr_t) frame;
+    const Image *target = (const Image *) (intptr_t) pattern;
+    GpuContext *gpu = (GpuContext *) (intptr_t) gpu_handle;
+    if (!src || !target || src->black || src->c != target->c) return 0;
+
+    int local_l = left - src->origin_x;
+    int local_t = top - src->origin_y;
+    int local_r = right - src->origin_x;
+    int local_b = bottom - src->origin_y;
+    if (local_l < 0 || local_t < 0 || local_r > src->w || local_b > src->h ||
+        local_r <= local_l || local_b <= local_t ||
+        width < 2 || height < 2 || width > local_r - local_l || height > local_b - local_t) {
+        return 0;
+    }
     if (budget <= 0) return -1;
     int64_t deadline = millis() + (budget < 3000 ? budget : 3000);
     Image *scaled = NULL;
     const Image *input = target;
     if (width != target->w || height != target->h) {
-        scaled = allocate(width, height, target->c);
+        scaled = allocate_img(width, height, target->c, 0, 0);
         if (!scaled) { fail(env, "Not enough memory to resize template"); return 0; }
-        if (!resize(target, scaled, deadline)) { free(scaled); return -1; }
+        if (!resize_img(target, scaled, deadline)) { free(scaled); return -1; }
         input = scaled;
     }
     Peak peak = {0};
-    int status = search(src, input, left, top, right, bottom, target->flat, deadline, &peak);
+    bool used_gpu = false;
+    int status = search_backend(gpu, backend_mode, src, input, local_l, local_t, local_r, local_b,
+                                target->flat, deadline, &peak, &used_gpu);
     free(scaled);
     if (millis() >= deadline) return -1;
     if (status == 1) {
-        const jdouble values[3] = {peak.x, peak.y, peak.score};
-        (*env)->SetDoubleArrayRegion(env, result, 0, 3, values);
+        const jdouble values[4] = {
+            (jdouble) (peak.x + src->origin_x),
+            (jdouble) (peak.y + src->origin_y),
+            peak.score,
+            used_gpu ? 1.0 : 0.0
+        };
+        (*env)->SetDoubleArrayRegion(env, result, 0, 4, values);
     }
     return status;
 }

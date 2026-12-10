@@ -121,6 +121,14 @@ private fun ImageRuntimeCard(localBusy: Boolean, requestCapture: (PendingCapture
                 ImageMode.RUNNING, ImageMode.PAUSED -> runtime.remainingMs?.let { "剩余 $it ms" } ?: "不限时"
                 else -> groupCountdownLabel(group)
             }, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+            val plannedCapture = remember(config.options, group, timed.connected) {
+                ImageCaptureService.resolveCandidates(context, config.options, group, ImagePurpose.RUN)
+                    .firstOrNull()?.title ?: "暂无可用方式"
+            }
+            val activeCapture = runtime.captureProvider ?: plannedCapture
+            val activeCompute = runtime.computeBackend ?: config.options.computeBackend.title
+            Text("捕获：$activeCapture · 计算：$activeCompute",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(runtime.message, style = MaterialTheme.typography.bodyMedium)
             val lastMatch = runtime.lastMatch
             if (lastMatch == null) {
@@ -143,7 +151,7 @@ private fun ImageRuntimeCard(localBusy: Boolean, requestCapture: (PendingCapture
                     ImageMode.PREVIEW -> Button(onClick = {}, enabled = false,
                         modifier = Modifier.weight(1f)) { Text("取样中…") }
                     ImageMode.IDLE -> Button(onClick = {
-                        requestCapture(PendingCapture(ImagePurpose.RUN, null, config.options, group.id))
+                        requestCapture(PendingCapture(ImagePurpose.RUN, null, config.options, group))
                     }, enabled = canStart, modifier = Modifier.weight(1f)) {
                         Text(if (localBusy) "处理中…" else "启动识别")
                     }
@@ -154,7 +162,7 @@ private fun ImageRuntimeCard(localBusy: Boolean, requestCapture: (PendingCapture
             OutlinedButton(onClick = { TapAccessibilityService.instance?.openImageToolbar() },
                 enabled = timed.connected && runtime.mode != ImageMode.PREVIEW,
                 modifier = Modifier.fillMaxWidth()) { Text("打开图像识别悬浮窗") }
-            Text("识别使用系统录屏授权，点击仍依赖无障碍手势；与串行计时独立启动、暂停和停止。",
+            Text("支持 MediaProjection 录屏、无障碍截图（API 30+）与 Shizuku 截屏自动回退；点击依赖无障碍手势，与串行计时独立控制。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -336,11 +344,11 @@ internal fun ImageScreen(model: MainViewModel) {
                     captureEnabled = configEditable,
                     onSelect = { testTemplateId = it.id },
                     onCrop = {
-                        requestCapture(PendingCapture(ImagePurpose.CROP, null, config.options))
+                        requestCapture(PendingCapture(ImagePurpose.CROP, null, config.options, config.selectedGroup))
                     },
                     onTest = {
                         testTemplate?.let { template ->
-                            requestCapture(PendingCapture(ImagePurpose.TEST, template, config.options))
+                            requestCapture(PendingCapture(ImagePurpose.TEST, template, config.options, config.selectedGroup))
                         }
                     },
                 )
@@ -525,7 +533,7 @@ private data class PendingCapture(
     val purpose: ImagePurpose,
     val template: ImageTemplate?,
     val options: ImageOptions,
-    val groupId: String? = null,
+    val group: ImageGroup? = null,
 )
 
 @Composable
@@ -537,11 +545,25 @@ private fun rememberCaptureRequester(): (PendingCapture) -> Unit {
         pending.value = null
         if (request == null) return@rememberLauncherForActivityResult
         val data = result.data
+        ImageCaptureService.clearPreview()
         if (result.resultCode != Activity.RESULT_OK || data == null) {
-            ImageCaptureService.report("未获得屏幕录制授权，已取消本次操作")
+            val fallback = ImageCaptureService.resolveCandidates(context, request.options, request.group, request.purpose)
+                .any { it != CaptureProvider.MEDIA_PROJECTION }
+            if (fallback && request.options.captureMode in setOf(CaptureMode.AUTO_FREQUENCY, CaptureMode.PERFORMANCE_FIRST)) {
+                runCatching {
+                    ImageCaptureService.startDirect(
+                        context = context,
+                        purpose = request.purpose,
+                        template = request.template,
+                        options = request.options,
+                        groupId = request.group?.id,
+                    )
+                }.onFailure { ImageCaptureService.report("回退屏幕获取失败：${it.message}") }
+            } else {
+                ImageCaptureService.report("未获得屏幕录制授权，已取消本次操作")
+            }
             return@rememberLauncherForActivityResult
         }
-        ImageCaptureService.clearPreview()
         runCatching {
             ImageCaptureService.start(
                 context = context,
@@ -550,18 +572,31 @@ private fun rememberCaptureRequester(): (PendingCapture) -> Unit {
                 purpose = request.purpose,
                 template = request.template,
                 options = request.options,
-                groupId = request.groupId,
+                groupId = request.group?.id,
             )
         }.onFailure { ImageCaptureService.report("无法启动屏幕识别：${it.message}") }
     }
     return remember(launcher) {
         { request ->
-            pending.value = request
-            runCatching { launcher.launch(ImageCaptureService.request(context)) }
-                .onFailure {
-                    pending.value = null
-                    ImageCaptureService.report("无法请求屏幕录制授权：${it.message}")
-                }
+            if (ImageCaptureService.needsConsent(context, request.options, request.group, request.purpose)) {
+                pending.value = request
+                runCatching { launcher.launch(ImageCaptureService.request(context)) }
+                    .onFailure {
+                        pending.value = null
+                        ImageCaptureService.report("无法请求屏幕录制授权：${it.message}")
+                    }
+            } else {
+                ImageCaptureService.clearPreview()
+                runCatching {
+                    ImageCaptureService.startDirect(
+                        context = context,
+                        purpose = request.purpose,
+                        template = request.template,
+                        options = request.options,
+                        groupId = request.group?.id,
+                    )
+                }.onFailure { ImageCaptureService.report("无法启动屏幕识别：${it.message}") }
+            }
         }
     }
 }
@@ -647,12 +682,42 @@ private fun OptionsCard(options: ImageOptions, editable: Boolean, onSave: (Image
     var continuous by remember(options) { mutableStateOf(options.continuous) }
     var background by remember(options) { mutableStateOf(options.background) }
     var logging by remember(options) { mutableStateOf(options.logging) }
+    var captureMode by remember(options) { mutableStateOf(options.captureMode) }
+    var computeBackend by remember(options) { mutableStateOf(options.computeBackend) }
     var error by remember(options) { mutableStateOf<String?>(null) }
     Card {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("识别参数", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text("全部时间为 ms；范围上下限均包含，每次重新抽取。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ChoiceButton(
+                label = "屏幕获取：${captureMode.title}",
+                options = CaptureMode.entries.toList(),
+                title = { it.title },
+                enabled = editable,
+            ) { captureMode = it }
+            Text(
+                when (captureMode) {
+                    CaptureMode.AUTO_FREQUENCY -> "高频（<1000 ms）优先 MediaProjection 录屏；低频（≥1000 ms）优先无障碍截图免弹窗，不可用或拒授时自动按性能链路回退。"
+                    CaptureMode.PERFORMANCE_FIRST -> "按 MediaProjection → 无障碍截图（≥1000 ms）→ Shizuku 截屏顺序尝试并自动回退。"
+                    CaptureMode.MEDIA_PROJECTION -> "仅使用 MediaProjection 录屏；延迟最低，需每次授予系统录屏。"
+                    CaptureMode.ACCESSIBILITY -> "仅使用无障碍截图（Android 11+，受系统 1000 ms 节流限制）；无需录屏弹窗。"
+                    CaptureMode.SHIZUKU -> "仅使用 Shizuku 截屏（需 Shizuku 13+ 已授权）；免录屏弹窗，优先直传未压缩像素。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ChoiceButton(
+                label = "计算后端：${computeBackend.title}",
+                options = ComputeBackend.entries.toList(),
+                title = { it.title },
+                enabled = editable,
+            ) { computeBackend = it }
+            Text(
+                "GPU 使用 OpenGL ES 3.1 Compute Shader 粗筛 + CPU NEON 精验；CPU 启用 ROI 零拷贝直传、静态帧跳过、NEON SIMD 与 2× 金字塔优化。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             NumberField("截图间隔 (ms，100～5000)", captureMs, editable) { captureMs = it }
             NumberField("识别间隔 (ms，200～10000)", recognitionMs, editable) { recognitionMs = it }
             Text("全局识别范围（相对屏幕，左/上/右/下 0～1000）", style = MaterialTheme.typography.labelLarge)
@@ -675,6 +740,8 @@ private fun OptionsCard(options: ImageOptions, editable: Boolean, onSave: (Image
                         continuous = continuous,
                         background = background,
                         logging = logging,
+                        captureMode = captureMode,
+                        computeBackend = computeBackend,
                     )
                 }
                 val failure = result.exceptionOrNull()
@@ -700,7 +767,7 @@ private fun ScreenToolsCard(
     Card {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("截图与匹配测试", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("授权系统录屏后约 3 秒抓取一帧，请在等待期间切换到目标应用。截图只在本机处理，不上传。",
+            Text("若当前策略需 MediaProjection 录屏，授权后约 3 秒抓取一帧；无障碍或 Shizuku 方式免弹窗，同样等待约 3 秒取样。截图只在本机处理。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (templates.isEmpty()) {
                 Text("需要先导入至少一个模板才能测试识别。", style = MaterialTheme.typography.bodySmall,

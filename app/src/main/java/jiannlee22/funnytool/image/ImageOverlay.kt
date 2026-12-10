@@ -55,6 +55,11 @@ internal fun ImageOverlayToolbar(move: (Float, Float) -> Unit, start: () -> Unit
                 val message = runtime.remainingMs?.let { "剩余 $it ms" } ?: runtime.message
                 Text(message, Modifier.widthIn(max = 222.dp), maxLines = 2, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelSmall)
+                runtime.captureProvider?.let { provider ->
+                    Text("$provider · ${runtime.computeBackend.orEmpty()}", Modifier.widthIn(max = 222.dp),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     when (runtime.mode) {
                         ImageMode.IDLE -> CompactToolbarChip("开始", primary = true, onClick = start)

@@ -2,6 +2,7 @@ package jiannlee22.funnytool
 
 import android.content.Context
 import android.os.Binder
+import android.os.ParcelFileDescriptor
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -18,6 +19,24 @@ class GroupEndActionUserService(context: Context) : IGroupEndActions.Stub() {
     override fun reboot(): String {
         requireAppCaller()
         return runCommand(listOf("/system/bin/svc", "power", "reboot"))
+    }
+
+    override fun captureScreen(writeEnd: ParcelFileDescriptor, raw: Boolean): String {
+        requireAppCaller()
+        val args = if (raw) listOf("/system/bin/screencap") else listOf("/system/bin/screencap", "-p")
+        val process = ProcessBuilder(args).start()
+        return try {
+            ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { output ->
+                process.inputStream.use { input -> input.copyTo(output, 64 * 1024) }
+                output.flush()
+            }
+            if (!process.waitFor(5000, TimeUnit.MILLISECONDS)) return "Shizuku 截屏超时"
+            val err = process.errorStream.bufferedReader().use { it.readText() }.trim()
+            err.take(300).ifEmpty { if (process.exitValue() != 0) "截屏退出码 ${process.exitValue()}" else "" }
+        } finally {
+            process.destroy()
+            runCatching { writeEnd.close() }
+        }
     }
 
     private fun requireAppCaller() {

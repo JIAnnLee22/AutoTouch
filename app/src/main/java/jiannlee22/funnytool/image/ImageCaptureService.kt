@@ -23,7 +23,9 @@ import jiannlee22.funnytool.GroupEndAction
 import jiannlee22.funnytool.MainActivity
 import jiannlee22.funnytool.PrivilegedEndActions
 import jiannlee22.funnytool.R
+import jiannlee22.funnytool.ShizukuAccess
 import jiannlee22.funnytool.TapAccessibilityService
+import jiannlee22.funnytool.shizukuAccess
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -49,6 +51,8 @@ internal data class ImageRuntime(
     val enabled: Int = 0,
     val groupName: String? = null,
     val remainingMs: Long? = null,
+    val captureProvider: String? = null,
+    val computeBackend: String? = null,
     val lastMatch: ImageMatch? = null,
     val scans: Long = 0,
     val clicks: Long = 0,
@@ -67,8 +71,14 @@ internal class ImageCaptureService : Service() {
         private val mutableState = MutableStateFlow(ImageRuntime())
         val state = mutableState.asStateFlow()
         private var current: ImageCaptureService? = null
-        private data class Request(val code: Int, val data: Intent, val purpose: ImagePurpose,
-            val template: ImageTemplate?, val options: ImageOptions, val groupId: String?)
+        private data class Request(
+            val code: Int,
+            val data: Intent?,
+            val purpose: ImagePurpose,
+            val template: ImageTemplate?,
+            val options: ImageOptions,
+            val groupId: String?,
+        )
         private var request: Request? = null
         private var visible = false
         private val main = android.os.Handler(android.os.Looper.getMainLooper())
@@ -76,17 +86,57 @@ internal class ImageCaptureService : Service() {
         fun request(context: Context): Intent {
             val manager = context.getSystemService(MediaProjectionManager::class.java)
             return if (Build.VERSION.SDK_INT >= 34) manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-                else manager.createScreenCaptureIntent()
+            else manager.createScreenCaptureIntent()
         }
 
-        fun start(context: Context, resultCode: Int, data: Intent, purpose: ImagePurpose,
-            template: ImageTemplate? = null, options: ImageOptions, groupId: String? = null) {
-            if (state.value.mode != ImageMode.IDLE || resultCode != Activity.RESULT_OK) return
+        fun resolveCandidates(
+            context: Context,
+            options: ImageOptions,
+            group: ImageGroup?,
+            purpose: ImagePurpose,
+        ): List<CaptureProvider> {
+            val hasAccessibility = TapAccessibilityService.instance != null
+            val hasShizuku = shizukuAccess() == ShizukuAccess.GRANTED
+            return resolveCaptureOrder(options, group, purpose, hasAccessibility, hasShizuku)
+        }
+
+        fun needsConsent(
+            context: Context,
+            options: ImageOptions,
+            group: ImageGroup?,
+            purpose: ImagePurpose,
+        ): Boolean = resolveCandidates(context, options, group, purpose).firstOrNull() == CaptureProvider.MEDIA_PROJECTION
+
+        fun start(
+            context: Context,
+            resultCode: Int,
+            data: Intent,
+            purpose: ImagePurpose,
+            template: ImageTemplate? = null,
+            options: ImageOptions,
+            groupId: String? = null,
+        ) {
+            if (resultCode != Activity.RESULT_OK) return
+            launchService(context, Request(resultCode, data, purpose, template, options, groupId))
+        }
+
+        fun startDirect(
+            context: Context,
+            purpose: ImagePurpose,
+            template: ImageTemplate? = null,
+            options: ImageOptions,
+            groupId: String? = null,
+        ) {
+            launchService(context, Request(Activity.RESULT_CANCELED, null, purpose, template, options, groupId))
+        }
+
+        private fun launchService(context: Context, pending: Request) {
+            if (state.value.mode != ImageMode.IDLE) return
             if ((context.applicationContext as FunnyToolApp).images.importing) {
                 report("正在导入图像识别配置，请稍候")
                 return
             }
-            request = Request(resultCode, data, purpose, template, options, groupId)
+            request = pending
             mutableState.value = ImageRuntime(mode = ImageMode.STARTING, message = "正在启动屏幕捕获", logs = state.value.logs)
             val token = request
             try {
@@ -94,7 +144,7 @@ internal class ImageCaptureService : Service() {
                 main.postDelayed({
                     if (request === token && state.value.mode == ImageMode.STARTING) {
                         request = null
-                        mutableState.value = state.value.copy(mode = ImageMode.IDLE, message = "捕获服务启动超时，请重新授权")
+                        mutableState.value = state.value.copy(mode = ImageMode.IDLE, message = "捕获服务启动超时，请重试")
                     }
                 }, 8000)
             } catch (error: Exception) {
@@ -106,10 +156,10 @@ internal class ImageCaptureService : Service() {
         fun stop() {
             request = null
             if (state.value.mode == ImageMode.STARTING && (current == null || current?.finishing == true)) {
-                // Let a queued foreground start enter onStartCommand and shut down there.
                 mutableState.value = state.value.copy(mode = ImageMode.IDLE, message = "图像功能已停止")
             } else current?.end("图像功能已停止")
         }
+
         fun screenOff() { current?.end("屏幕已关闭，图像功能已停止") }
         fun pause() { current?.pauseRun() }
         fun resume() { current?.resumeRun() }
@@ -120,17 +170,20 @@ internal class ImageCaptureService : Service() {
             visible = value
             if (!value && current?.foregroundOnly == true) current?.end("已离开应用，前台图像识别已停止")
         }
+
         fun accessibilityLost() {
             current?.takeIf { it.runningPurpose == ImagePurpose.RUN }?.end("无障碍服务已断开：两种模式都无法点击", error = true)
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val worker = Executors.newSingleThreadExecutor { run -> Thread({
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-        run.run()
-    }, "FunnyToolMatch") }.asCoroutineDispatcher()
-    private var frames: ProjectionFrames? = null
+    private val worker = Executors.newSingleThreadExecutor { run ->
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            run.run()
+        }, "FunnyToolMatch")
+    }.asCoroutineDispatcher()
+    private var coordinator: CaptureCoordinator? = null
     private var scanJob: Job? = null
     private var tapJob: Job? = null
     private var countdownJob: Job? = null
@@ -146,6 +199,7 @@ internal class ImageCaptureService : Service() {
     private var scanEpoch = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop" || intent?.action == "stop_all") {
             if (intent.action == "stop_all") {
@@ -160,14 +214,15 @@ internal class ImageCaptureService : Service() {
             return START_NOT_STICKY
         }
         val input = request.also { request = null }
-        if (input == null && frames != null && !finishing) return START_NOT_STICKY
-        if (finishing) {
-            // A new user start can arrive before Android delivers onDestroy for the old session.
-            finishing = false
-        }
+        if (input == null && coordinator != null && !finishing) return START_NOT_STICKY
+        if (finishing) finishing = false
         try {
-            ServiceCompat.startForeground(this, NOTIFICATION, notification(input?.purpose),
-                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
+            val fgsType = when {
+                Build.VERSION.SDK_INT >= 29 && input?.data != null -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                Build.VERSION.SDK_INT >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                else -> 0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION, notification(input?.purpose), fgsType)
             current = this
             if (input == null) { end("图像功能已停止"); return START_NOT_STICKY }
             runningPurpose = input.purpose
@@ -177,33 +232,64 @@ internal class ImageCaptureService : Service() {
             if (input.purpose == ImagePurpose.RUN && TapAccessibilityService.instance == null) {
                 end("请先连接无障碍服务", error = true); return START_NOT_STICKY
             }
-            val projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(input.code, input.data)
-                ?: error("没有有效的屏幕捕获授权")
             val group = if (input.purpose == ImagePurpose.RUN) {
                 (application as FunnyToolApp).images.state.value.config.groups.firstOrNull { it.id == input.groupId }
                     ?: error("运行组不存在，请重新选择")
-            } else null
+            } else {
+                input.groupId?.let { id ->
+                    (application as FunnyToolApp).images.state.value.config.groups.firstOrNull { it.id == id }
+                }
+            }
+            val rawCandidates = resolveCandidates(this, input.options, group, input.purpose)
+            val candidates = if (input.data != null) rawCandidates else rawCandidates.filter { it != CaptureProvider.MEDIA_PROJECTION }
+            if (candidates.isEmpty()) {
+                val hint = when (input.options.captureMode) {
+                    CaptureMode.ACCESSIBILITY -> "无障碍截图需要 Android 11+ 且已连接无障碍服务"
+                    CaptureMode.SHIZUKU -> shizukuAccess().label
+                    else -> "没有可用的屏幕获取方式，请授权录屏、连接无障碍（Android 11+）或启动 Shizuku"
+                }
+                end(hint, error = true)
+                return START_NOT_STICKY
+            }
             val captureMs = group?.scanIntervalMs ?: input.options.captureMs
             val generation = ++epoch
-            val capture = ProjectionFrames(this, projection, captureMs) { message ->
-                scope.launch { if (epoch == generation) end(message, error = true) }
+            lateinit var capture: CaptureCoordinator
+            val projectionFactory: (() -> ProjectionFrames)? = input.data?.let { consentData ->
+                {
+                    val projection = getSystemService(MediaProjectionManager::class.java)
+                        .getMediaProjection(input.code, consentData)
+                        ?: error("没有有效的屏幕捕获授权")
+                    ProjectionFrames(this, projection) { message ->
+                        scope.launch {
+                            if (epoch == generation) {
+                                capture.onProjectionError(message)
+                            }
+                        }
+                    }
+                }
             }
-            frames = capture
+            capture = CaptureCoordinator(this, candidates, projectionFactory, ::log)
+            coordinator = capture
             if (input.purpose != ImagePurpose.RUN) TapAccessibilityService.instance?.setImageToolbarSampling(true)
             scanJob = scope.launch {
                 try {
                     if (input.purpose != ImagePurpose.RUN) waitBeforePreview()
-                    // Do not create the virtual display or read any frames during the preview countdown.
                     capture.start()
                     log("开始屏幕捕获：${if (input.purpose == ImagePurpose.RUN) "图像点击" else "单次预览（不点击）"}")
-                    process(input, group, captureMs)
+                    process(input, group, captureMs, capture)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    end("图像功能异常：${failure.message}", error = true)
+                } catch (_: LinkageError) {
+                    end("图像匹配动态库加载失败，请检查安装包架构", error = true)
+                } catch (_: OutOfMemoryError) {
+                    end("图像处理内存不足，已停止", error = true)
                 }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { end("图像功能异常：${failure.message}", error = true) }
-                catch (_: LinkageError) { end("图像匹配动态库加载失败，请检查安装包架构", error = true) }
-                catch (_: OutOfMemoryError) { end("图像处理内存不足，已停止", error = true) }
             }
-        } catch (error: Exception) { end("屏幕授权或前台服务启动失败：${error.message}", error = true) }
+        } catch (error: Exception) {
+            end("屏幕授权或前台服务启动失败：${error.message}", error = true)
+        }
         return START_NOT_STICKY
     }
 
@@ -232,7 +318,12 @@ internal class ImageCaptureService : Service() {
             .setContentIntent(open).addAction(0, "停止图像功能", stop).addAction(0, "全部停止", all).setOngoing(true).build()
     }
 
-    private suspend fun process(input: Request, group: ImageGroup?, captureMs: Int) {
+    private suspend fun process(
+        input: Request,
+        group: ImageGroup?,
+        captureMs: Int,
+        capture: CaptureCoordinator,
+    ) {
         val store = (application as FunnyToolApp).images
         val config = store.state.value.config
         val configured = when (input.purpose) {
@@ -254,21 +345,35 @@ internal class ImageCaptureService : Service() {
                         try { matcher.add(template, bitmap) } finally { bitmap.recycle() }
                     }
                     loaded += template
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: Exception) { issue("${template.name} 无法加载：${error.message}") }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    issue("${template.name} 无法加载：${error.message}")
+                }
             }
-            if (matcher != null) check(loaded.isNotEmpty()) { "没有可读取的图像模板" }
+            if (matcher != null) {
+                check(loaded.isNotEmpty()) { "没有可读取的图像模板" }
+                val backendLabel = withContext(worker) { matcher.backendLabel() }
+                log("计算后端：$backendLabel")
+                mutableState.value = state.value.copy(computeBackend = backendLabel)
+            }
             if (input.purpose != ImagePurpose.RUN) {
-                val frame = awaitFrame() ?: error("没有可用的屏幕画面")
+                val frame = awaitPreviewFrame(capture) ?: error("没有可用的屏幕画面")
                 try {
-                    val slice = if (matcher == null) null else withContext(worker) { matcher.match(frame.bitmap, frame.sequence, loaded) }
+                    val slice = if (matcher == null) null else withContext(worker) { matcher.match(frame, loaded) }
                     check(slice == null || slice.slowTemplates.isEmpty()) { "模板匹配超时，请缩小搜索区域、关闭多尺度或裁小模板" }
                     val result = slice?.matches?.values?.firstOrNull()
                     check(frame.geometry == CaptureGeometry.read(this)) { "预览时屏幕已变化，请重新取样" }
-                    val preview = frame.bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: error("无法生成预览")
-                    mutableState.value = state.value.copy(preview = ImagePreview(preview, result, input.purpose))
-                    end("预览已就绪，返回 FunnyTool 查看")
-                } finally { frame.release() }
+                    val sourceBitmap = checkNotNull(frame.bitmap) { "预览图像不可用" }
+                    val preview = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false) ?: error("无法生成预览")
+                    mutableState.value = state.value.copy(
+                        captureProvider = frame.sourceLabel,
+                        preview = ImagePreview(preview, result, input.purpose),
+                    )
+                    end("预览已就绪（${frame.sourceLabel}），返回 FunnyTool 查看")
+                } finally {
+                    frame.release()
+                }
                 return
             }
             val queue = ImageTasks(loaded, ::log)
@@ -276,19 +381,24 @@ internal class ImageCaptureService : Service() {
             val runningGroup = checkNotNull(group)
             runEndAction = runningGroup.endAction
             countdownBudgetMs = runningGroup.stopAfterMs.takeIf { it > 0 }
-            mutableState.value = state.value.copy(mode = ImageMode.RUNNING, enabled = loaded.size,
-                groupName = runningGroup.name, remainingMs = countdownBudgetMs,
-                message = "${runningGroup.name} · 正在识别屏幕")
+            mutableState.value = state.value.copy(
+                mode = ImageMode.RUNNING,
+                enabled = loaded.size,
+                groupName = runningGroup.name,
+                remainingMs = countdownBudgetMs,
+                captureProvider = capture.currentProvider?.title,
+                message = "${runningGroup.name} · 正在识别屏幕",
+            )
             startCountdown()
             val options = input.options
             val scanMs = runningGroup.scanIntervalMs ?: options.recognitionMs
-            // The display may not have produced a frame at the very first poll.
             val firstFrameTimeout = maxOf(8000L, 2L * captureMs + 2000)
             var nextScan = 0L
             var firstFrameAt = now()
             var lastScannedAt = 0L
-            var lastSampledAt = -1L
             var scanned = false
+            var roiGeo: CaptureGeometry? = null
+            var cachedRoi: PixelBox? = null
             val firstPass = if (options.continuous) null else loaded.mapTo(linkedSetOf()) { it.id }
             while (!finishing) {
                 if (state.value.mode == ImageMode.PAUSED) { firstFrameAt = now(); delay(40); continue }
@@ -297,11 +407,14 @@ internal class ImageCaptureService : Service() {
                 val timestamp = now()
                 expireLogs()
                 if (timestamp >= nextScan && (firstPass == null || firstPass.isNotEmpty() || queue.count > 0)) {
-                    val sample = frames?.sample(lastSampledAt + 1)
-                    if (sample != null) {
-                        val (frame, sampledAt) = sample
-                        lastSampledAt = sampledAt
-                        // Native processing suspends this coroutine. A separate dispatcher drives due taps.
+                    val curGeo = CaptureGeometry.read(this)
+                    if (roiGeo != curGeo) {
+                        roiGeo = curGeo
+                        cachedRoi = checkNotNull(matcher).roiFor(curGeo, loaded)
+                    }
+                    val frame = capture.acquire(cachedRoi, options.color, needBitmap = false)
+                    val sampledAt = now()
+                    if (frame != null) {
                         val started = now()
                         val thisEpoch = scanEpoch
                         try {
@@ -309,7 +422,7 @@ internal class ImageCaptureService : Service() {
                             val armIds = firstPass?.toSet()
                             val only = armIds?.plus(confirmationIds)
                             val slice = withContext(worker) {
-                                checkNotNull(matcher).match(frame.bitmap, frame.sequence, loaded, only, confirmationIds.firstOrNull())
+                                checkNotNull(matcher).match(frame, loaded, only, confirmationIds.firstOrNull())
                             }
                             if (expireCountdown()) break
                             if (thisEpoch == scanEpoch && state.value.mode == ImageMode.RUNNING && frame.geometry == CaptureGeometry.read(this)) {
@@ -318,7 +431,11 @@ internal class ImageCaptureService : Service() {
                                     slice.matches[template.id]?.takeIf { it.score >= template.threshold }
                                 }
                                 if (slice.attempted.isNotEmpty()) {
-                                    mutableState.value = state.value.copy(scans = state.value.scans + 1, lastMatch = last ?: state.value.lastMatch)
+                                    mutableState.value = state.value.copy(
+                                        scans = state.value.scans + 1,
+                                        captureProvider = frame.sourceLabel,
+                                        lastMatch = last ?: state.value.lastMatch,
+                                    )
                                 }
                                 queue.observe(ImageObservation(frame.geometry, sampledAt, slice), now(), armIds)
                                 firstPass?.removeAll(slice.attempted)
@@ -330,9 +447,11 @@ internal class ImageCaptureService : Service() {
                                 lastScannedAt = now()
                             }
                             val work = now() - started
-                            val interval = maxOf(scanMs.toLong(), work + 50)
+                            val interval = maxOf(scanMs.toLong(), capture.minIntervalMs(), work + 50)
                             nextScan = started + interval
-                        } finally { frame.release() }
+                        } finally {
+                            frame.release()
+                        }
                     } else if (!scanned && timestamp - firstFrameAt > firstFrameTimeout || scanned && timestamp - lastScannedAt > 30_000) {
                         error("无法继续读取屏幕画面")
                     }
@@ -344,16 +463,14 @@ internal class ImageCaptureService : Service() {
                 delay((nextScan - now()).coerceIn(25L, 250L))
             }
         } finally {
-            // withContext waits for a running native call before the cached pixels are freed.
             resource?.close()
         }
     }
 
-    private suspend fun awaitFrame(): ScreenFrame? = withTimeoutOrNull(5000) {
+    private suspend fun awaitPreviewFrame(capture: CaptureCoordinator): CapturedFrame? = withTimeoutOrNull(5000) {
         while (true) {
-            val sample = frames?.sample()
-            if (sample != null) {
-                val (frame) = sample
+            val frame = capture.acquire(roi = null, color = true, needBitmap = true)
+            if (frame != null) {
                 if (frame.geometry == CaptureGeometry.read(this@ImageCaptureService)) return@withTimeoutOrNull frame
                 frame.release()
             }
@@ -398,8 +515,11 @@ internal class ImageCaptureService : Service() {
                     }
                     delay(25)
                 }
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { end("图像点击异常：${error.message}", error = true) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                end("图像点击异常：${error.message}", error = true)
+            }
         }
     }
 
@@ -439,12 +559,14 @@ internal class ImageCaptureService : Service() {
             message = "已暂停，已清空待提交图像点击")
         log("图像点击暂停")
     }
+
     private fun resumeRun() {
         if (state.value.mode != ImageMode.PAUSED) return
         mutableState.value = state.value.copy(mode = ImageMode.RUNNING, message = "继续识别屏幕")
         startCountdown()
         log("图像点击恢复")
     }
+
     private fun updatePending() { mutableState.value = state.value.copy(pending = tasks?.count ?: 0) }
     private fun issue(message: String) { mutableState.value = state.value.copy(errors = state.value.errors + 1, message = message); log(message) }
     private fun log(message: String) {
@@ -452,12 +574,14 @@ internal class ImageCaptureService : Service() {
         val at = System.currentTimeMillis()
         mutableState.value = state.value.copy(logs = (state.value.logs.filter { it.at >= at - EXPIRE_LOG_MS } + ImageLog(at, message)).takeLast(300))
     }
+
     private fun expireLogs() {
         val logs = state.value.logs
         if (logs.firstOrNull()?.let { it.at < System.currentTimeMillis() - EXPIRE_LOG_MS } == true) {
             mutableState.value = state.value.copy(logs = logs.dropWhile { it.at < System.currentTimeMillis() - EXPIRE_LOG_MS })
         }
     }
+
     private fun finishRun(message: String, countdownExpired: Boolean = false) {
         if (finishing) return
         val action = runEndAction
@@ -483,8 +607,8 @@ internal class ImageCaptureService : Service() {
         scanEpoch++
         tasks?.invalidate()
         tasks = null
-        frames?.close()
-        frames = null
+        coordinator?.close()
+        coordinator = null
         scanJob?.cancel()
         tapJob?.cancel()
         countdownJob?.cancel()
@@ -492,12 +616,19 @@ internal class ImageCaptureService : Service() {
         countdownBudgetMs = null
         runEndAction = GroupEndAction.NONE
         if (error) issue(message) else log(message)
-        mutableState.value = state.value.copy(mode = ImageMode.IDLE, pending = 0,
-            remainingMs = if (countdownExpired) 0 else null, message = message)
+        mutableState.value = state.value.copy(
+            mode = ImageMode.IDLE,
+            pending = 0,
+            remainingMs = if (countdownExpired) 0 else null,
+            captureProvider = null,
+            computeBackend = null,
+            message = message,
+        )
         TapAccessibilityService.instance?.setImageToolbarSampling(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
+
     override fun onDestroy() {
         if (current === this) {
             end("图像服务已关闭")
@@ -507,5 +638,6 @@ internal class ImageCaptureService : Service() {
         worker.close()
         super.onDestroy()
     }
+
     private fun now() = SystemClock.elapsedRealtime()
 }

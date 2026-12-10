@@ -29,6 +29,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -53,6 +54,7 @@ import jiannlee22.funnytool.image.MAX_IMAGE_TEMPLATES
 import jiannlee22.funnytool.image.ImageTapResult
 import jiannlee22.funnytool.image.ImageTemplate
 import jiannlee22.funnytool.image.PixelBox
+import jiannlee22.funnytool.image.ScreenshotThrottledException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -552,11 +554,20 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
             ImageCaptureService.report("请先结束串行悬浮编辑"); return
         }
         ImageCaptureService.clearPreview()
-        val intent = Intent(this, ImageOverlayConsentActivity::class.java)
-            .setAction(if (purpose == ImagePurpose.RUN) "opencv_run" else "opencv_crop")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(intent) }.onFailure {
-            ImageCaptureService.report("无法打开屏幕共享授权：${it.message}")
+        if (ImageCaptureService.needsConsent(this, config.options, config.selectedGroup, purpose)) {
+            val intent = Intent(this, ImageOverlayConsentActivity::class.java)
+                .setAction(if (purpose == ImagePurpose.RUN) "opencv_run" else "opencv_crop")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { startActivity(intent) }.onFailure {
+                ImageCaptureService.report("无法打开屏幕共享授权：${it.message}")
+            }
+        } else {
+            ImageCaptureService.startDirect(
+                context = this,
+                purpose = purpose,
+                options = config.options,
+                groupId = config.selectedGroupId,
+            )
         }
     }
 
@@ -732,6 +743,53 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
                 if (accepted) onSubmit(point.first, point.second) else finish(ImageTapResult.FAILED)
             }
         } ?: ImageTapResult.TIMEOUT
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    internal suspend fun takeScreenBitmap(timeoutMs: Long = 3000L): Result<Bitmap> {
+        if (instance !== this) return Result.failure(IllegalStateException("无障碍服务未连接"))
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { continuation ->
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val buffer = screenshot.hardwareBuffer
+                            val result = try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                if (wrapped == null) {
+                                    Result.failure(IllegalStateException("无法读取无障碍截图缓冲"))
+                                } else {
+                                    try {
+                                        val software = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                        if (software == null) Result.failure(IllegalStateException("无法转换无障碍截图格式"))
+                                        else Result.success(software)
+                                    } finally {
+                                        wrapped.recycle()
+                                    }
+                                }
+                            } catch (e: Throwable) {
+                                Result.failure(e)
+                            } finally {
+                                buffer.close()
+                            }
+                            if (continuation.isActive) continuation.resume(result)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            val error: Throwable = when (errorCode) {
+                                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> ScreenshotThrottledException()
+                                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> IllegalStateException("当前界面受系统安全保护，禁止无障碍截屏")
+                                ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> IllegalStateException("无障碍服务缺少截屏权限，请重新启用")
+                                else -> IllegalStateException("无障碍截屏失败（错误码 $errorCode）")
+                            }
+                            if (continuation.isActive) continuation.resume(Result.failure(error))
+                        }
+                    },
+                )
+            }
+        } ?: Result.failure(IllegalStateException("无障碍截屏超时"))
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit

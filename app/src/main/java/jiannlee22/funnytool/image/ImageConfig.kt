@@ -13,6 +13,8 @@ internal data class PixelBox(val left: Int, val top: Int, val right: Int, val bo
     val centerY get() = (top + bottom) / 2f
     fun intersect(other: PixelBox): PixelBox? = PixelBox(maxOf(left, other.left), maxOf(top, other.top),
         minOf(right, other.right), minOf(bottom, other.bottom)).takeIf { it.width > 0 && it.height > 0 }
+    fun union(other: PixelBox): PixelBox = PixelBox(minOf(left, other.left), minOf(top, other.top),
+        maxOf(right, other.right), maxOf(bottom, other.bottom))
     fun contains(x: Float, y: Float) = x >= left && x < right && y >= top && y < bottom
 }
 
@@ -85,6 +87,20 @@ internal data class ImageTemplate(
     }
 }
 
+internal enum class CaptureMode(val title: String) {
+    AUTO_FREQUENCY("自动（按频率择优+回退）"),
+    PERFORMANCE_FIRST("性能优先（自动回退）"),
+    MEDIA_PROJECTION("仅 MediaProjection 录屏"),
+    ACCESSIBILITY("仅无障碍截图（API 30+）"),
+    SHIZUKU("仅 Shizuku 截屏"),
+}
+
+internal enum class ComputeBackend(val title: String) {
+    AUTO("自动（优先 GPU，不支持回退 CPU）"),
+    GPU("GPU 加速（OpenGL ES 3.1）"),
+    CPU("CPU 深度优化"),
+}
+
 internal data class ImageOptions(
     val captureMs: Int = 200,
     val recognitionMs: Int = 500,
@@ -94,6 +110,8 @@ internal data class ImageOptions(
     val continuous: Boolean = true,
     val background: Boolean = true,
     val logging: Boolean = true,
+    val captureMode: CaptureMode = CaptureMode.AUTO_FREQUENCY,
+    val computeBackend: ComputeBackend = ComputeBackend.AUTO,
 ) {
     init {
         require(captureMs in 100..5000 && recognitionMs in 200..10_000) { "截图间隔 100～5000 ms；识别间隔 200～10000 ms" }

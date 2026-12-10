@@ -51,7 +51,7 @@ internal object PrivilegedEndActions {
         }
         pending = scope.launch {
             val args = Shizuku.UserServiceArgs(ComponentName(context.packageName, GroupEndActionUserService::class.java.name))
-                .processNameSuffix("end_actions").daemon(false).version(1)
+                .processNameSuffix("end_actions").daemon(false).version(2)
             var connection: ServiceConnection? = null
             val result = try {
                 val service = withTimeoutOrNull(5000L) {

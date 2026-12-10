@@ -13,12 +13,31 @@ internal class ImageOverlayConsentActivity : ComponentActivity() {
         val purpose = purpose()
         val data = result.data
         val service = TapAccessibilityService.instance
-        if (purpose != null && result.resultCode == Activity.RESULT_OK && data != null && service?.hasImageToolbar == true) {
+        if (purpose != null && service?.hasImageToolbar == true) {
             val config = (application as FunnyToolApp).images.state.value.config
-            ImageCaptureService.start(this, result.resultCode, data, purpose, options = config.options,
-                groupId = config.selectedGroupId)
-        } else if (result.resultCode != Activity.RESULT_OK) {
-            ImageCaptureService.report("未获得屏幕共享授权，已取消")
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                ImageCaptureService.start(
+                    context = this,
+                    resultCode = result.resultCode,
+                    data = data,
+                    purpose = purpose,
+                    options = config.options,
+                    groupId = config.selectedGroupId,
+                )
+            } else {
+                val fallback = ImageCaptureService.resolveCandidates(this, config.options, config.selectedGroup, purpose)
+                    .any { it != CaptureProvider.MEDIA_PROJECTION }
+                if (fallback && config.options.captureMode in setOf(CaptureMode.AUTO_FREQUENCY, CaptureMode.PERFORMANCE_FIRST)) {
+                    ImageCaptureService.startDirect(
+                        context = this,
+                        purpose = purpose,
+                        options = config.options,
+                        groupId = config.selectedGroupId,
+                    )
+                } else {
+                    ImageCaptureService.report("未获得屏幕共享授权，已取消")
+                }
+            }
         }
         finish()
     }

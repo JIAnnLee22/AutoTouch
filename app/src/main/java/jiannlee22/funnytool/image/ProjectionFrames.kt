@@ -10,7 +10,6 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.SystemClock
 import android.view.Display
 
 internal data class CaptureGeometry(val width: Int, val height: Int, val rotation: Int, val density: Int) {
@@ -25,37 +24,28 @@ internal data class CaptureGeometry(val width: Int, val height: Int, val rotatio
     }
 }
 
-internal class ScreenFrame(val bitmap: Bitmap, val geometry: CaptureGeometry, val sequence: Long) {
-    private var references = 1
-    @Synchronized fun retain() = apply { references++ }
-    @Synchronized fun release() { if (--references == 0) bitmap.recycle() }
-}
-
-/** Owns the reader and virtual display on a capture thread; only the newest unused frame is retained. */
+/**
+ * On-demand MediaProjection frame source. Does not poll or copy bitmaps on a timer;
+ * reads the newest Surface buffer only when recognition asks for a frame.
+ */
 internal class ProjectionFrames(
     private val context: Context,
     private val projection: MediaProjection,
-    private val captureMs: Int,
     private val ended: (String) -> Unit,
 ) {
     private val thread = HandlerThread("FunnyToolCapture", android.os.Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
     private val handler = Handler(thread.looper)
     private val displayManager = context.getSystemService(DisplayManager::class.java)
     private val lock = Any()
-    private var latest: ScreenFrame? = null
+    private var latest: CapturedFrame? = null
     private var reader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var geometry: CaptureGeometry? = null
-    private val poll = object : Runnable {
-        override fun run() {
-            safely { reader?.let { sender -> geometry?.let { readFrame(sender, it) } } }
-            if (!closed) handler.postDelayed(this, captureMs.toLong())
-        }
-    }
     @Volatile private var closed = false
     private var sizeCompatible = true
     private var registered = false
     private var listening = false
+    private var frameSequence = 0L
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() { if (!closed) ended("屏幕共享授权已失效，需重新授权") }
@@ -66,7 +56,6 @@ internal class ProjectionFrames(
                 sizeCompatible = width == actual.width && height == actual.height
                 if (!sizeCompatible) {
                     clearLatest()
-                    // A resize/rotation can deliver the old size first. Reject persistent mismatches.
                     handler.postDelayed({ if (!closed && !sizeCompatible) ended("捕获范围不是完整屏幕，请重新授权并选择整个屏幕") }, 2000)
                 }
             }
@@ -86,19 +75,62 @@ internal class ProjectionFrames(
                 displayManager.registerDisplayListener(listener, handler)
                 listening = true
                 updateDisplay(CaptureGeometry.read(context))
-                handler.post(poll)
             }
         }
     }
 
-    // A static screen may not produce another buffer. Polling first drains the newest available
-    // image, then retains the last unchanged screen, tagged with this new observation time.
-    fun sample(after: Long = 0): Pair<ScreenFrame, Long>? = synchronized(lock) {
-        if (sampledAt < after) null else latest?.let { it.retain() to sampledAt }
+    fun acquire(roi: PixelBox?, color: Boolean, needBitmap: Boolean): CapturedFrame? = synchronized(lock) {
+        if (closed || !sizeCompatible) return@synchronized null
+        val sender = reader ?: return@synchronized null
+        val size = geometry ?: return@synchronized null
+        val image = sender.acquireLatestImage()
+        if (image == null) {
+            val cached = latest ?: return@synchronized null
+            val compatible = if (needBitmap) cached.bitmap != null else cached.hasNative
+            return@synchronized if (compatible) cached.retain() else null
+        }
+        image.use { frame ->
+            if (frame.width != size.width || frame.height != size.height) return@synchronized null
+            val plane = frame.planes[0]
+            check(plane.pixelStride == 4) { "屏幕缓冲格式不受支持" }
+            val captured = if (needBitmap) {
+                val buffer = plane.buffer
+                val rowWidth = plane.rowStride / 4
+                val padded = Bitmap.createBitmap(rowWidth, size.height, Bitmap.Config.ARGB_8888)
+                val bitmap = try {
+                    if (buffer.remaining() >= padded.byteCount) padded.copyPixelsFromBuffer(buffer)
+                    else {
+                        val bytes = java.nio.ByteBuffer.allocateDirect(padded.byteCount)
+                        bytes.put(buffer).rewind()
+                        padded.copyPixelsFromBuffer(bytes)
+                    }
+                    if (rowWidth == size.width) padded else Bitmap.createBitmap(padded, 0, 0, size.width, size.height)
+                } catch (error: Throwable) {
+                    padded.recycle()
+                    throw error
+                }
+                if (bitmap !== padded) padded.recycle()
+                CapturedFrame.fromBitmap(size, ++frameSequence, bitmap, "MediaProjection")
+            } else {
+                val box = roi ?: PixelBox(0, 0, size.width, size.height)
+                CapturedFrame.fromRgbaBuffer(
+                    geometry = size,
+                    sequence = ++frameSequence,
+                    buffer = plane.buffer,
+                    pixelStride = plane.pixelStride,
+                    rowStride = plane.rowStride,
+                    roi = box,
+                    color = color,
+                    sourceLabel = "MediaProjection",
+                )
+            }
+            latest?.release()
+            latest = captured
+            return@synchronized captured.retain()
+        }
     }
-    private var sampledAt = 0L
-    private var frameSequence = 0L
-    private fun clearLatest() = synchronized(lock) { latest?.release(); latest = null; sampledAt = 0L }
+
+    private fun clearLatest() = synchronized(lock) { latest?.release(); latest = null }
 
     private inline fun safely(block: () -> Unit) {
         if (closed) return
@@ -107,17 +139,20 @@ internal class ProjectionFrames(
     }
 
     @SuppressLint("WrongConstant") // ImageReader's RGBA_8888 is expressed as PixelFormat.
-    private fun updateDisplay(size: CaptureGeometry) {
+    private fun updateDisplay(size: CaptureGeometry) = synchronized(lock) {
         if (geometry == size) return
-        clearLatest()
+        latest?.release()
+        latest = null
         val old = reader
-        val fresh = ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 3)
+        val fresh = ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 2)
         reader = fresh
         try {
             val display = virtualDisplay
             if (display == null) {
-                virtualDisplay = checkNotNull(projection.createVirtualDisplay("FunnyToolCapture", size.width,
-                    size.height, size.density, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, fresh.surface, null, handler))
+                virtualDisplay = checkNotNull(projection.createVirtualDisplay(
+                    "FunnyToolCapture", size.width, size.height, size.density,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, fresh.surface, null, handler,
+                ))
             } else {
                 // Android 14+ permits only one virtual display per consent token.
                 display.surface = null
@@ -128,51 +163,19 @@ internal class ProjectionFrames(
         } finally { old?.close() }
     }
 
-    private fun readFrame(sender: ImageReader, size: CaptureGeometry) {
-        if (reader !== sender) return
-        if (!sizeCompatible) {
-            sender.acquireLatestImage()?.close()
-            return
-        }
-        val polledAt = SystemClock.elapsedRealtime()
-        sender.acquireLatestImage()?.use { image ->
-            if (image.width != size.width || image.height != size.height) return
-            val plane = image.planes[0]
-            check(plane.pixelStride == 4) { "屏幕缓冲格式不受支持" }
-            val buffer = plane.buffer
-            val rowWidth = plane.rowStride / 4
-            val padded = Bitmap.createBitmap(rowWidth, size.height, Bitmap.Config.ARGB_8888)
-            val bitmap = try {
-                // Some devices omit trailing padding on the last row.
-                if (buffer.remaining() >= padded.byteCount) padded.copyPixelsFromBuffer(buffer)
-                else {
-                    val bytes = java.nio.ByteBuffer.allocateDirect(padded.byteCount)
-                    bytes.put(buffer).rewind()
-                    padded.copyPixelsFromBuffer(bytes)
-                }
-                if (rowWidth == size.width) padded else Bitmap.createBitmap(padded, 0, 0, size.width, size.height)
-            } catch (error: Throwable) { padded.recycle(); throw error }
-            if (bitmap !== padded) padded.recycle()
-            synchronized(lock) {
-                if (closed) bitmap.recycle() else {
-                    latest?.release()
-                    latest = ScreenFrame(bitmap, size, ++frameSequence)
-                    sampledAt = polledAt
-                }
-            }
-        }
-        synchronized(lock) { if (!closed && latest != null) sampledAt = polledAt }
-    }
-
     fun close() {
         closed = true
         clearLatest()
-        handler.removeCallbacks(poll)
         handler.post {
+            val oldReader: ImageReader?
+            synchronized(lock) {
+                oldReader = reader
+                reader = null
+            }
             if (listening) runCatching { displayManager.unregisterDisplayListener(listener) }
             if (registered) runCatching { projection.unregisterCallback(projectionCallback) }
             runCatching { virtualDisplay?.release() }
-            runCatching { reader?.close() }
+            runCatching { oldReader?.close() }
             runCatching { projection.stop() }
             thread.quitSafely()
         }

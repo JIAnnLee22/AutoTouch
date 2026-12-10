@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:name=".FunnyToolApp"
@@ -33,8 +34,12 @@
         <service
             android:name=".image.ImageCaptureService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection"
-            android:stopWithTask="false" />
+            android:foregroundServiceType="mediaProjection|specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Automated screen recognition via accessibility screenshot or Shizuku" />
+        </service>
         <service
             android:name=".TapAccessibilityService"
             android:exported="true"

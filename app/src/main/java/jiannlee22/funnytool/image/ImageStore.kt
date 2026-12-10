@@ -294,7 +294,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
     }
 
     private fun encode(config: ImageConfig) = JSONObject().apply {
-        put("version", 4)
+        put("version", 5)
         put("selectedGroupId", config.selectedGroupId)
         put("groups", JSONArray().apply { config.groups.forEach { group -> put(JSONObject().apply {
             put("id", group.id); put("name", group.name); put("stopAfterMs", group.stopAfterMs)
@@ -306,6 +306,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
             put("captureMs", o.captureMs); put("recognitionMs", o.recognitionMs); put("search", o.search.json())
             put("color", o.color); put("multiScale", o.multiScale); put("continuous", o.continuous)
             put("background", o.background); put("logging", o.logging)
+            put("captureMode", o.captureMode.name); put("computeBackend", o.computeBackend.name)
         })
         put("templates", JSONArray().apply { config.templates.forEach { t -> put(JSONObject().apply {
             put("id", t.id); put("name", t.name); put("enabled", t.enabled); put("threshold", t.threshold)
@@ -326,7 +327,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
     private fun decodeRoot(root: JSONObject, importingFile: Boolean = false): ImageConfig {
         fun JSONObject.int(name: String) = if (importingFile) configInt(name) else getInt(name)
         val version = if (root.has("version")) root.int("version") else 1
-        require(version in 1..4) { "不支持的图像配置版本：$version" }
+        require(version in 1..5) { "不支持的图像配置版本：$version" }
         val groups = if (version == 1) ImageConfig().groups else root.getJSONArray("groups").let { array ->
             List(array.length()) { index ->
                 val group = array.getJSONObject(index)
@@ -340,8 +341,13 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
         val selectedId = if (version == 1) DEFAULT_IMAGE_GROUP_ID else root.getString("selectedGroupId")
         require(selectedId in groupIds && groupIds.size == groups.size && groupIds.none { it.isBlank() }) { "图像分组或选定组无效" }
         val o = root.getJSONObject("options")
+        val captureMode = if (version >= 5 && o.has("captureMode")) CaptureMode.valueOf(o.getString("captureMode"))
+        else CaptureMode.AUTO_FREQUENCY
+        val computeBackend = if (version >= 5 && o.has("computeBackend")) ComputeBackend.valueOf(o.getString("computeBackend"))
+        else ComputeBackend.AUTO
         val options = ImageOptions(o.int("captureMs"), o.int("recognitionMs"), o.box("search", importingFile),
-            o.getBoolean("color"), o.getBoolean("multiScale"), o.getBoolean("continuous"), o.getBoolean("background"), o.getBoolean("logging"))
+            o.getBoolean("color"), o.getBoolean("multiScale"), o.getBoolean("continuous"), o.getBoolean("background"), o.getBoolean("logging"),
+            captureMode = captureMode, computeBackend = computeBackend)
         val templates = root.getJSONArray("templates")
         require(templates.length() <= MAX_IMAGE_TEMPLATES)
         val items = List(templates.length()) { index ->

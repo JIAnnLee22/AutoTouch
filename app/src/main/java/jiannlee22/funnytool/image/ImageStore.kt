@@ -30,11 +30,13 @@ import jiannlee22.funnytool.readConfigJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -43,7 +45,7 @@ import org.json.JSONObject
 
 private val Context.imageDataStore by preferencesDataStore("image_click")
 internal data class StoredImages(val config: ImageConfig = ImageConfig(), val ready: Boolean = false,
-    val error: String? = null, val assetGeneration: String? = null)
+    val error: String? = null, val assetGeneration: String? = null, val imageRevision: Long = 0L)
 
 private const val IMAGE_ARCHIVE_LIMIT = 256L * 1024 * 1024
 private const val IMAGE_ENTRY_LIMIT = 68L * 1024 * 1024
@@ -57,11 +59,12 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
     private val generationKey = stringPreferencesKey("asset_generation")
     private val lock = Mutex()
     private val directory = File(context.filesDir, "image_templates")
+    private val imageRevision = MutableStateFlow(0L)
     // Accessed by UI and MediaProjection start on Main.
     var importing = false
         private set
-    val state = store.data.map { values ->
-        runCatching { StoredImages(decode(values[key]), ready = true, assetGeneration = values[generationKey]) }
+    val state = combine(store.data, imageRevision) { values, revision ->
+        runCatching { StoredImages(decode(values[key]), ready = true, assetGeneration = values[generationKey], imageRevision = revision) }
             .getOrElse { StoredImages(error = "图像配置读取失败，未覆盖原数据：${it.message}") }
     }.catch { emit(StoredImages(error = "图像存储读取失败：${it.message}")) }
         .stateIn(scope, SharingStarted.Eagerly, StoredImages())
@@ -134,6 +137,7 @@ internal class ImageStore(private val context: Context, scope: CoroutineScope) {
                 config.copy(templates = if (exists) config.templates.map { if (it.id == template.id) template else it }
                     else config.templates + template)
             }
+            if (bitmap != null) imageRevision.update { it + 1 }
         }
     }
 

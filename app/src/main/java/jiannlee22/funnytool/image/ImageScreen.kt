@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,6 +21,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -304,6 +308,7 @@ internal fun ImageScreen(model: MainViewModel) {
                 TemplateCard(
                     template = template,
                     assetGeneration = stored.assetGeneration,
+                    imageRevision = stored.imageRevision,
                     editable = configEditable,
                     onEdit = { editor = EditorTarget(template) },
                     onDuplicate = { mutate("模板已复制") { store.duplicate(template) } },
@@ -414,8 +419,8 @@ internal fun ImageScreen(model: MainViewModel) {
             bitmap = target.bitmap,
             locked = locked || saving,
             onDismiss = { editor = null },
-            onSave = { saved ->
-                store.save(saved, target.bitmap)
+            onSave = { saved, updatedBitmap ->
+                store.save(saved, updatedBitmap)
                 notice = "模板已保存"
             },
         )
@@ -565,6 +570,7 @@ private fun rememberCaptureRequester(): (PendingCapture) -> Unit {
 private fun TemplateCard(
     template: ImageTemplate,
     assetGeneration: String?,
+    imageRevision: Long,
     editable: Boolean,
     onEdit: () -> Unit,
     onDuplicate: () -> Unit,
@@ -573,7 +579,7 @@ private fun TemplateCard(
 ) {
     val context = LocalContext.current
     val store = remember(context) { (context.applicationContext as FunnyToolApp).images }
-    val thumbnail by produceState<Bitmap?>(initialValue = null, template.id, assetGeneration) {
+    val thumbnail by produceState<Bitmap?>(initialValue = null, template.id, assetGeneration, imageRevision) {
         value = withContext(Dispatchers.IO) {
             runCatching { store.loadBitmap(template.id, thumbnail = true) }.getOrNull()
         }
@@ -781,75 +787,112 @@ private fun MatchPanel(bitmap: Bitmap, match: ImageMatch?, purpose: ImagePurpose
 }
 
 @Composable
-internal fun CropPanel(bitmap: Bitmap, locked: Boolean, onUseCrop: (Bitmap) -> Unit,
-    actionLabel: String = "用裁剪图新建模板", numericFields: Boolean = true, previewModifier: Modifier = Modifier) {
+internal fun CropPanel(
+    bitmap: Bitmap,
+    locked: Boolean,
+    onUseCrop: (Bitmap) -> Unit,
+    actionLabel: String = "用裁剪图新建模板",
+    numericFields: Boolean = true,
+    previewModifier: Modifier = Modifier,
+    hintText: String? = null,
+    onCancel: (() -> Unit)? = null,
+) {
     val input = remember(bitmap) { BoxInput(RelativeBox(100, 100, 900, 900)) }
     var selected by remember(bitmap) { mutableStateOf(numericFields) }
     var dragStart by remember(bitmap) { mutableStateOf<Offset?>(null) }
     var error by remember(bitmap) { mutableStateOf<String?>(null) }
     val box = input.readOrNull("裁剪范围")
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(if (numericFields) "在截图上拖动框选目标图案；数值为相对整张截图的 0～1000 边界。"
+        Text(
+            hintText ?: if (numericFields) "在截图上拖动框选目标图案；数值为相对整张截图的 0～1000 边界。"
             else "在截图上拖动框选目标图案，然后保存。",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Box(previewModifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height)
-            .clip(RoundedCornerShape(12.dp))
-            .pointerInput(bitmap, locked) {
-                if (locked) return@pointerInput
-                detectDragGestures(
-                    onDragStart = { start ->
-                        dragStart = start
-                        input.set(boxFrom(start, start, size.width, size.height))
-                    },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        dragStart?.let { start ->
-                            input.set(boxFrom(start, change.position, size.width, size.height))
-                        }
-                    },
-                    onDragEnd = { selected = true; dragStart = null },
-                    onDragCancel = { dragStart = null },
-                )
-            }) {
-            Image(bitmap = bitmap.asImageBitmap(), contentDescription = "待裁剪截图",
-                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            Canvas(Modifier.fillMaxSize()) {
-                if (selected || dragStart != null) box?.let { drawCrop(it) }
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(previewModifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height)
+                .clip(RoundedCornerShape(12.dp))
+                .pointerInput(bitmap, locked) {
+                    if (locked) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { start ->
+                            dragStart = start
+                            input.set(boxFrom(start, start, size.width, size.height))
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            dragStart?.let { start ->
+                                input.set(boxFrom(start, change.position, size.width, size.height))
+                            }
+                        },
+                        onDragEnd = { selected = true; dragStart = null },
+                        onDragCancel = { dragStart = null },
+                    )
+                }) {
+                Image(bitmap = bitmap.asImageBitmap(), contentDescription = "待裁剪截图",
+                    modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                Canvas(Modifier.fillMaxSize()) {
+                    if (selected || dragStart != null) box?.let { drawCrop(it) }
+                }
             }
+        }
+        if (bitmap.width >= 2 && bitmap.height >= 2) {
+            val previewRect = box?.let { cropRect(bitmap, it) }
+            val info = if ((selected || dragStart != null) && previewRect != null) {
+                "原图 ${bitmap.width}×${bitmap.height} px · 选中 ${previewRect.width}×${previewRect.height} px"
+            } else {
+                "原图 ${bitmap.width}×${bitmap.height} px"
+            }
+            Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (numericFields) BoxFields("裁剪范围", input, !locked)
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-        Button(onClick = {
-            error = null
-            val selection = input.readOrNull("裁剪范围")
-            if (selection == null) {
-                error = "请输入有效的 0～1000 整数边界"
-                return@Button
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (onCancel != null) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    enabled = !locked,
+                    modifier = Modifier.weight(1f),
+                ) { Text("取消") }
             }
-            if (bitmap.width < 2 || bitmap.height < 2) {
-                error = "截图尺寸太小，无法裁剪"
-                return@Button
-            }
-            val left = (selection.left * bitmap.width / 1000f).roundToInt().coerceIn(0, bitmap.width - 1)
-            val top = (selection.top * bitmap.height / 1000f).roundToInt().coerceIn(0, bitmap.height - 1)
-            val right = (selection.right * bitmap.width / 1000f).roundToInt()
-                .coerceIn(left + 1, bitmap.width)
-            val bottom = (selection.bottom * bitmap.height / 1000f).roundToInt()
-                .coerceIn(top + 1, bitmap.height)
-            val width = right - left
-            val height = bottom - top
-            if (width < 2 || height < 2) {
-                error = "裁剪区域太小，请扩大框选范围"
-                return@Button
-            }
-            val cropped = runCatching { Bitmap.createBitmap(bitmap, left, top, width, height) }.getOrNull()
-            if (cropped == null) {
-                error = "无法裁剪该区域"
-                return@Button
-            }
-            onUseCrop(cropped)
-        }, enabled = !locked && selected) { Text(actionLabel) }
+            Button(
+                onClick = {
+                    error = null
+                    val selection = input.readOrNull("裁剪范围")
+                    if (selection == null) {
+                        error = "请输入有效的 0～1000 整数边界"
+                        return@Button
+                    }
+                    if (bitmap.width < 2 || bitmap.height < 2) {
+                        error = "截图尺寸太小，无法裁剪"
+                        return@Button
+                    }
+                    val rect = cropRect(bitmap, selection)
+                    if (rect.width < 2 || rect.height < 2) {
+                        error = "裁剪区域太小，请扩大框选范围"
+                        return@Button
+                    }
+                    val cropped = runCatching {
+                        Bitmap.createBitmap(bitmap, rect.left, rect.top, rect.width, rect.height)
+                    }.getOrNull()
+                    if (cropped == null) {
+                        error = "无法裁剪该区域"
+                        return@Button
+                    }
+                    onUseCrop(cropped)
+                },
+                enabled = !locked && selected,
+                modifier = if (onCancel != null) Modifier.weight(1f) else Modifier,
+            ) { Text(actionLabel) }
+        }
     }
+}
+
+private fun cropRect(bitmap: Bitmap, selection: RelativeBox): PixelBox {
+    val left = (selection.left * bitmap.width / 1000f).roundToInt().coerceIn(0, bitmap.width - 1)
+    val top = (selection.top * bitmap.height / 1000f).roundToInt().coerceIn(0, bitmap.height - 1)
+    val right = (selection.right * bitmap.width / 1000f).roundToInt().coerceIn(left + 1, bitmap.width)
+    val bottom = (selection.bottom * bitmap.height / 1000f).roundToInt().coerceIn(top + 1, bitmap.height)
+    return PixelBox(left, top, right, bottom)
 }
 
 private fun boxFrom(start: Offset, end: Offset, width: Int, height: Int): RelativeBox {
@@ -908,24 +951,86 @@ private fun TemplateEditorDialog(
     bitmap: Bitmap?,
     locked: Boolean,
     onDismiss: () -> Unit,
-    onSave: suspend (ImageTemplate) -> Unit,
+    onSave: suspend (ImageTemplate, Bitmap?) -> Unit,
 ) {
+    val context = LocalContext.current
+    val store = remember(context) { (context.applicationContext as FunnyToolApp).images }
     val form = remember(template) { TemplateForm(template) }
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var sourceBitmap by remember(template.id, bitmap) { mutableStateOf(bitmap) }
+    var workingBitmap by remember(template.id, bitmap) { mutableStateOf(bitmap) }
+    var imageLoading by remember(template.id, bitmap) { mutableStateOf(bitmap == null) }
+    var imageError by remember(template.id, bitmap) { mutableStateOf<String?>(null) }
+    var cropping by remember(template.id, bitmap) { mutableStateOf(false) }
+    LaunchedEffect(template.id, bitmap) {
+        if (bitmap == null) {
+            imageLoading = true
+            imageError = null
+            runCatching { store.loadBitmap(template.id) }
+                .onSuccess {
+                    sourceBitmap = it
+                    workingBitmap = it
+                }
+                .onFailure {
+                    imageError = it.message ?: "无法读取模板图片"
+                }
+            imageLoading = false
+        }
+    }
     val enabled = !locked && !saving
     AlertDialog(
-        onDismissRequest = { if (!saving) onDismiss() },
+        onDismissRequest = { if (!saving && !cropping) onDismiss() },
         title = { Text(if (bitmap != null) "新建图像模板" else "编辑图像模板") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (bitmap == null) {
-                    Text("模板图片沿用已保存文件；如需换图，请删除当前模板后重新导入。",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = "新模板图片",
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp), contentScale = ContentScale.Fit)
+                when {
+                    imageLoading -> Text(
+                        "正在读取已保存的模板图片…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    workingBitmap != null -> {
+                        val current = workingBitmap!!
+                        Image(
+                            bitmap = current.asImageBitmap(),
+                            contentDescription = "模板图片",
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            contentScale = ContentScale.Fit,
+                        )
+                        val modified = sourceBitmap != null && current !== sourceBitmap
+                        val sizeText = if (modified) {
+                            "当前 ${current.width}×${current.height} px（已裁剪，原图 ${sourceBitmap!!.width}×${sourceBitmap!!.height} px）"
+                        } else {
+                            "当前尺寸 ${current.width}×${current.height} px"
+                        }
+                        Text(
+                            sizeText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (modified) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { cropping = true },
+                                enabled = enabled && current.width >= 2 && current.height >= 2,
+                            ) { Text("进一步裁剪") }
+                            if (modified) {
+                                TextButton(
+                                    onClick = { workingBitmap = sourceBitmap },
+                                    enabled = enabled,
+                                ) { Text("还原原图") }
+                            }
+                        }
+                    }
+                    else -> Text(
+                        imageError ?: "无法读取已保存的模板图片；仍可修改参数并保存。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 OutlinedTextField(value = form.name, onValueChange = { form.name = it },
                     label = { Text("模板名称（1～80 个字符）") }, singleLine = true, enabled = enabled,
@@ -986,7 +1091,8 @@ private fun TemplateEditorDialog(
                 scope.launch {
                     error = null
                     try {
-                        onSave(result.getOrThrow())
+                        val bitmapToSave = if (bitmap != null || workingBitmap !== sourceBitmap) workingBitmap else null
+                        onSave(result.getOrThrow(), bitmapToSave)
                         onDismiss()
                     } catch (e: Exception) {
                         error = e.message ?: "保存失败"
@@ -1000,6 +1106,58 @@ private fun TemplateEditorDialog(
             TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") }
         },
     )
+    if (cropping) {
+        workingBitmap?.let { current ->
+            TemplateCropDialog(
+                bitmap = current,
+                onDismiss = { cropping = false },
+                onApply = { cropped ->
+                    workingBitmap = cropped
+                    cropping = false
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TemplateCropDialog(
+    bitmap: Bitmap,
+    onDismiss: () -> Unit,
+    onApply: (Bitmap) -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+        ) {
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(20.dp)) {
+                val maxPreviewHeight = (maxHeight * 0.42f).coerceIn(120.dp, 320.dp)
+                val previewWidth = (maxPreviewHeight * (bitmap.width.toFloat() / bitmap.height)).coerceAtLeast(48.dp)
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("进一步裁剪模板", style = MaterialTheme.typography.titleLarge)
+                    CropPanel(
+                        bitmap = bitmap,
+                        locked = false,
+                        onUseCrop = onApply,
+                        actionLabel = "应用裁剪",
+                        numericFields = true,
+                        previewModifier = Modifier.widthIn(max = previewWidth),
+                        hintText = "在模板图上拖动框选要保留的区域，也可微调 0～1000 边界。",
+                        onCancel = onDismiss,
+                    )
+                }
+            }
+        }
+    }
 }
 
 private data class EditorTarget(val template: ImageTemplate, val bitmap: Bitmap? = null)

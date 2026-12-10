@@ -20,8 +20,8 @@ android {
         applicationId = "jiannlee22.funnytool"
         minSdk = 26
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1014").get().toInt()
-        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.3").get()
+        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1015").get().toInt()
+        versionName = providers.gradleProperty("releaseVersion").orElse("0.2.4").get()
     }
     splits {
         abi {

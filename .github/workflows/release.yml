@@ -67,13 +67,16 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           if [[ -z "$KEYSTORE_BASE64" || -z "$STORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
             echo 'Missing required signing secrets: configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD.' >&2
             exit 1
           fi
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/funnytool-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/funnytool-release.p12"
           test -s "$RUNNER_TEMP/funnytool-release.p12"
+          keytool -list -keystore "$RUNNER_TEMP/funnytool-release.p12" -storetype PKCS12 \
+            -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
 
       - name: Lint and build per-ABI release APKs
         env:
@@ -97,7 +100,7 @@ jobs:
             sleep "$((attempt * 30))"
           done
           if [[ "$build_exit" != 0 ]]; then
-            summary="$(tail -n 120 "$RUNNER_TEMP/funnytool-gradle.log")"
+            summary="$(tail -n 35 "$RUNNER_TEMP/funnytool-gradle.log")"
             summary=${summary//'%'/'%25'}
             summary=${summary//$'\r'/'%0D'}
             summary=${summary//$'\n'/'%0A'}

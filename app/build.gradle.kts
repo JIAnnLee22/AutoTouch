@@ -39,7 +39,9 @@ android {
     require(suppliedSigningValues == 0 || suppliedSigningValues == 4) { "Provide all four ANDROID signing variables, or none." }
     val localSigningFile = rootProject.file(".signing/signing.properties")
     val resolvedSigning = if (suppliedSigningValues == 4) {
-        listOf(signingValues[0]!!, signingValues[1]!!, signingValues[2]!!, signingValues[3]!!)
+        val rawPath = signingValues[0]!!.trim()
+        val resolvedPath = if (file(rawPath).isAbsolute) rawPath else rootProject.file(rawPath).path
+        listOf(resolvedPath, signingValues[1]!!, signingValues[2]!!.trim(), signingValues[3]!!)
     } else if (localSigningFile.isFile) {
         val props = Properties().apply { localSigningFile.inputStream().use(::load) }
         val values = listOf("storeFile", "storePassword", "keyAlias", "keyPassword").map { props.getProperty(it)?.trim().orEmpty() }

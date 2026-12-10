@@ -144,8 +144,8 @@ jobs:
             printf '本版在编辑图像模板时支持对模板图片进一步裁剪范围，保存后自动更新缩略图。\n\n' >> dist/NOTES.md
           elif [[ "$RELEASE_TAG" == 'v0.2.5' ]]; then
             printf '本版新增多源屏幕获取（MediaProjection 按需 ROI 直传 / 无障碍截图 API 30+ / Shizuku 管道截屏）及按频率择优与自动回退；新增 GPU（OpenGL ES 3.1 Compute）与 CPU（NEON SIMD + 2× 金字塔 + 静态区域跳过）深度优化并支持配置切换。\n\n' >> dist/NOTES.md
-          elif [[ "$RELEASE_TAG" == 'v0.2.6' ]]; then
-            printf '本版起全面切换为仅使用私有签名构建（功能同 v0.2.5）；首次从旧共享签名版切换需先导出配置并卸载旧版。\n\n' >> dist/NOTES.md
+          elif [[ "$RELEASE_TAG" == 'v0.2.6' || "$RELEASE_TAG" == 'v0.2.7' ]]; then
+            printf '本版起全面切换为仅使用私有签名构建（包含多源屏幕获取与 GPU/CPU 优化）；首次从旧共享签名版切换需先导出配置并卸载旧版。\n\n' >> dist/NOTES.md
           fi
           printf '使用私有密钥签名，可在签名一致时覆盖升级；若此前安装过旧共享签名版，首次切换需先备份配置并卸载旧版。\n' >> dist/NOTES.md
           printf '\n仅在用户授权无障碍服务并主动开始后执行；锁屏或屏幕变化后不自动恢复。\n' >> dist/NOTES.md

@@ -3,11 +3,13 @@ package jiannlee22.funnytool
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,7 +37,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -55,21 +56,23 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -82,13 +85,27 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import jiannlee22.funnytool.image.ImageCaptureService
 import jiannlee22.funnytool.image.ImageMode
 import jiannlee22.funnytool.image.ImageScreen
+import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
+import java.io.IOException
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        setContent { FunnyTheme { FunnyHome() } }
+        val settings = (application as FunnyToolApp).store
+        updateSystemBars(settings.darkTheme.value)
+        setContent {
+            val darkTheme by settings.darkTheme.collectAsStateWithLifecycle()
+            SideEffect { updateSystemBars(darkTheme) }
+            FunnyTheme(darkTheme) { FunnyHome(darkTheme) }
+        }
+    }
+
+    private fun updateSystemBars(darkTheme: Boolean) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { darkTheme },
+            navigationBarStyle = SystemBarStyle.auto(0xE6FFFFFF.toInt(), 0x801B1B1B.toInt()) { darkTheme },
+        )
     }
 
     override fun onStart() { super.onStart(); ImageCaptureService.setVisible(true) }
@@ -98,24 +115,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable
-fun FunnyTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = darkColorScheme(
-        primary = Color(0xFF5BE6BC), onPrimary = Color(0xFF002C22),
-        secondary = Color(0xFFFFB49E), background = Color(0xFF101D2D),
-        surface = Color(0xFF142335), surfaceContainer = Color(0xFF1B2B3E),
-        surfaceContainerHigh = Color(0xFF24364B), onBackground = Color(0xFFE4EDF5),
-        onSurface = Color(0xFFE4EDF5), onSurfaceVariant = Color(0xFFAFBAC8),
-    ), content = content)
-}
-
 private enum class HomeTab(val title: String) {
     PERMISSIONS("权限确认"), TIMED("串行计时"), IMAGE("图像识别"),
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun FunnyHome(model: MainViewModel = viewModel()) {
+private fun FunnyHome(darkTheme: Boolean, model: MainViewModel = viewModel()) {
     var selected by rememberSaveable { mutableStateOf(HomeTab.PERMISSIONS) }
     val pages = rememberSaveableStateHolder()
     Scaffold(topBar = {
@@ -136,7 +142,7 @@ private fun FunnyHome(model: MainViewModel = viewModel()) {
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             pages.SaveableStateProvider(selected.name) {
                 when (selected) {
-                    HomeTab.PERMISSIONS -> PermissionsScreen()
+                    HomeTab.PERMISSIONS -> PermissionsScreen(darkTheme)
                     HomeTab.TIMED -> TimedScreen(model)
                     HomeTab.IMAGE -> ImageScreen(model)
                 }
@@ -316,7 +322,7 @@ private fun TimedScreen(model: MainViewModel) {
             model.save(updated, targetGroup); selected = null
         })
     }
-    groupAction?.let { action -> AlertDialog(onDismissRequest = { groupAction = null },
+    groupAction?.let { action -> ExplicitAlertDialog(
         title = { Text(if (action == "add") "新建组" else "编辑组") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -328,20 +334,19 @@ private fun TimedScreen(model: MainViewModel) {
             if (action == "add") model.addGroup(groupName, endAction) else model.editGroup(groupName, endAction)
             groupAction = null
         }) { Text("保存") } }, dismissButton = { TextButton(onClick = { groupAction = null }) { Text("取消") } }) }
-    deleting?.let { region -> AlertDialog(onDismissRequest = { deleting = null },
+    deleting?.let { region -> ExplicitAlertDialog(
         title = { Text("删除 ${region.name}？") }, text = { Text("删除将立即保存。如果其他区域依赖它，需要先解除依赖。") },
         confirmButton = { TextButton(onClick = { model.delete(region.id); deleting = null }) { Text("删除") } },
         dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } }) }
-    state.error?.let { message -> AlertDialog(onDismissRequest = {
-        model.clearError()
-    }, title = { Text("请检查") }, text = { Text(message) }, confirmButton = {
+    state.error?.let { message -> ExplicitAlertDialog(title = { Text("请检查") }, text = { Text(message) }, confirmButton = {
         TextButton(onClick = { model.clearError() }) { Text("知道了") }
     }) }
 }
 
 @Composable
-private fun PermissionsScreen() {
+private fun PermissionsScreen(darkTheme: Boolean) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val timed by TapAccessibilityService.state.collectAsStateWithLifecycle()
     val connected = timed.connected
     val capture by ImageCaptureService.state.collectAsStateWithLifecycle()
@@ -382,6 +387,34 @@ private fun PermissionsScreen() {
                     Column {
                         Text("FunnyTool", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                         Text("权限与系统设置", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("暗色主题", fontWeight = FontWeight.SemiBold)
+                            Text("关闭后使用亮色主题", style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = darkTheme,
+                            modifier = Modifier.semantics { contentDescription = "暗色主题" },
+                            onCheckedChange = { checked ->
+                                scope.launch {
+                                    try {
+                                        (context.applicationContext as FunnyToolApp).store.setDarkTheme(checked)
+                                    } catch (e: IOException) {
+                                        settingsError = "主题无法保存：${e.message}"
+                                    }
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -459,8 +492,7 @@ private fun PermissionsScreen() {
             }
         }
     }
-    if (disclosure) AlertDialog(onDismissRequest = { disclosure = false },
-        title = { Text("启用前请了解") },
+    if (disclosure) ExplicitAlertDialog(title = { Text("启用前请了解") },
         text = { Text("FunnyTool 将通过无障碍服务，在你主动开始后模拟跨应用点击，并显示区域编辑与停止工具条。无障碍不读取页面树。图像识别需单独授权屏幕共享；不会上传画面，也不会自动开启或恢复点击。\n\n系统可能要求允许受限设置；仅在你信任此安装包时操作。已提交的一次按压可能在停止后完成，最长为你配置的按压时长（上限 200 ms）。") },
         confirmButton = { TextButton(onClick = {
             disclosure = false
@@ -468,8 +500,7 @@ private fun PermissionsScreen() {
                 .onFailure { settingsError = "无法打开系统无障碍设置，请手动进入系统设置开启：${it.message}" }
         }) { Text("了解，打开设置") } },
         dismissButton = { TextButton(onClick = { disclosure = false }) { Text("取消") } })
-    settingsError?.let { message -> AlertDialog(onDismissRequest = { settingsError = null },
-        title = { Text("请检查") }, text = { Text(message) },
+    settingsError?.let { message -> ExplicitAlertDialog(title = { Text("请检查") }, text = { Text(message) },
         confirmButton = { TextButton(onClick = { settingsError = null }) { Text("知道了") } }) }
 }
 
@@ -517,7 +548,7 @@ private fun ShizukuPermissionCard() {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
-    if (disclosure) AlertDialog(onDismissRequest = { disclosure = false }, title = { Text("授权系统结束动作？") },
+    if (disclosure) ExplicitAlertDialog(title = { Text("授权系统结束动作？") },
         text = { Text("已授权时，选中组正常结束可强行停止其他应用或重启整台设备。仅为可信安装包授权；共享开发签名的私钥公开，建议使用私有签名构建。") },
         confirmButton = { TextButton(onClick = {
             disclosure = false
@@ -545,7 +576,7 @@ private fun RegionDialog(region: ClickRegion, config: AppConfig, onDismiss: () -
     var targetGroup by remember { mutableStateOf(config.selectedGroupId) }
     var source by remember { mutableStateOf(region.sourceRegionId) }
     var error by remember { mutableStateOf<String?>(null) }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("编辑区域") }, text = {
+    ExplicitAlertDialog(title = { Text("编辑区域") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("区域名称") }, singleLine = true)
             ChoiceButton("所属组：${config.groups.first { it.id == targetGroup }.name}", config.groups.map { it.id },

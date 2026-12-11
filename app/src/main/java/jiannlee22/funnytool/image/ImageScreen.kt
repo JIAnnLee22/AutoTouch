@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -22,15 +23,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -68,10 +66,13 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -87,11 +88,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import jiannlee22.funnytool.ConfigTransferCard
+import jiannlee22.funnytool.ExplicitAlertDialog
 import jiannlee22.funnytool.FunnyToolApp
 import jiannlee22.funnytool.GroupEndActionPicker
 import jiannlee22.funnytool.MainViewModel
-import jiannlee22.funnytool.configFileActions
+import jiannlee22.funnytool.RegionMoveHandle
 import jiannlee22.funnytool.TapAccessibilityService
+import jiannlee22.funnytool.configFileActions
+import jiannlee22.funnytool.explicitDialogProperties
 
 @Composable
 private fun ImageRuntimeCard(localBusy: Boolean, requestCapture: (PendingCapture) -> Unit) {
@@ -395,13 +399,13 @@ internal fun ImageScreen(model: MainViewModel) {
     }
 
     error?.let { message ->
-        AlertDialog(onDismissRequest = { error = null }, title = { Text("请检查") },
+        ExplicitAlertDialog(title = { Text("请检查") },
             text = { Text(message) }, confirmButton = {
                 TextButton(onClick = { error = null }) { Text("知道了") }
             })
     }
     deleting?.let { template ->
-        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除 ${template.name}？") },
+        ExplicitAlertDialog(title = { Text("删除 ${template.name}？") },
             text = { Text("模板参数和已保存的模板图片都会删除，无法恢复。") },
             confirmButton = {
                 TextButton(
@@ -481,7 +485,7 @@ private fun ImageGroupDialog(group: ImageGroup, isNew: Boolean, onDismiss: () ->
     var scanInterval by remember(group.id) { mutableStateOf(group.scanIntervalMs?.toString().orEmpty()) }
     val durationMs = duration.toLongOrNull()?.takeIf { it >= 0 }
     val scanMs = scanInterval.toIntOrNull()?.takeIf { it in IMAGE_SCAN_INTERVAL_MS }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(if (isNew) "新建图像组" else "编辑图像组") },
+    ExplicitAlertDialog(title = { Text(if (isNew) "新建图像组" else "编辑图像组") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("组名") },
@@ -878,6 +882,8 @@ internal fun CropPanel(
     var dragAction by remember(bitmap) { mutableStateOf<CropDragAction?>(null) }
     var dragStartPos by remember(bitmap) { mutableStateOf(Offset.Zero) }
     var dragStartBox by remember(bitmap) { mutableStateOf<RelativeBox?>(null) }
+    var previewSize by remember(bitmap) { mutableStateOf(IntSize.Zero) }
+    var assistPosition by remember(bitmap) { mutableStateOf<Offset?>(null) }
     var error by remember(bitmap) { mutableStateOf<String?>(null) }
     val box = input.readOrNull("裁剪范围")
     val minUnitW = maxOf(1, ceil(2f / bitmap.width.coerceAtLeast(2) * 1000f).toInt()).coerceAtMost(999)
@@ -889,7 +895,7 @@ internal fun CropPanel(
     val dynamicHint = when {
         !selected && dragAction == null -> hintText ?: "没有选框：在截图上拖动手指框出目标图案。"
         selected && moveMode -> "移动模式：在截图任意处拖动可平移选框；调整好后可点「完成移动」。"
-        selected -> "拖动右边/下边把手可调整大小，拖动框内或点击「移动位置」可平移选框。"
+        selected -> "拖动「✥ 移动」或选框内部可平移；拖动右边/下边把手可调整大小。"
         else -> hintText ?: "拖动手指框出目标图案。"
     }
 
@@ -901,11 +907,13 @@ internal fun CropPanel(
         )
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(previewModifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height)
+                .onSizeChanged { previewSize = it }
                 .clip(RoundedCornerShape(12.dp))
                 .pointerInput(bitmap, locked) {
                     if (locked) return@pointerInput
                     detectDragGestures(
                         onDragStart = { start ->
+                            if (assistPosition != null) return@detectDragGestures
                             dragStartPos = start
                             val currentBox = latestBox
                             if (!latestSelected || currentBox == null) {
@@ -996,7 +1004,8 @@ internal fun CropPanel(
                     modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 Canvas(Modifier.fillMaxSize()) {
                     if (selected || dragAction == CropDragAction.DRAW) {
-                        box?.let { drawCrop(it, dragAction, moveMode, showHandles = selected) }
+                        val action = if (assistPosition != null) CropDragAction.MOVE else dragAction
+                        box?.let { drawCrop(it, action, moveMode, showHandles = selected) }
                     }
                 }
             }
@@ -1011,7 +1020,34 @@ internal fun CropPanel(
             Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (selected) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                RegionMoveHandle(
+                    dragKey = bitmap,
+                    description = "按住拖动移动选框",
+                    enabled = !locked && box != null && previewSize.width > 0 && previewSize.height > 0,
+                    onDragStart = {
+                        if (dragAction == null) {
+                            assistPosition = box?.let { Offset(it.left.toFloat(), it.top.toFloat()) }
+                        }
+                    },
+                    onDragEnd = { assistPosition = null },
+                    onDragCancel = { assistPosition = null },
+                ) move@{ delta ->
+                    val position = assistPosition ?: return@move
+                    val selection = input.readOrNull("裁剪范围") ?: return@move
+                    val width = selection.right - selection.left
+                    val height = selection.bottom - selection.top
+                    // Accumulate fractional units and clamp every step so reversing at an edge moves immediately.
+                    val x = (position.x + delta.x * 1000f / previewSize.width).coerceIn(0f, 1000f - width)
+                    val y = (position.y + delta.y * 1000f / previewSize.height).coerceIn(0f, 1000f - height)
+                    assistPosition = Offset(x, y)
+                    val left = x.roundToInt()
+                    val top = y.roundToInt()
+                    input.set(RelativeBox(left, top, left + width, top + height))
+                }
                 if (moveMode) {
                     FilledTonalButton(
                         onClick = { moveMode = false },
@@ -1029,6 +1065,7 @@ internal fun CropPanel(
                     onClick = {
                         selected = false
                         moveMode = false
+                        assistPosition = null
                         error = null
                     },
                     enabled = !locked,
@@ -1234,8 +1271,7 @@ private fun TemplateEditorDialog(
         }
     }
     val enabled = !locked && !saving
-    AlertDialog(
-        onDismissRequest = { if (!saving && !cropping) onDismiss() },
+    ExplicitAlertDialog(
         title = { Text(if (bitmap != null) "新建图像模板" else "编辑图像模板") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1381,8 +1417,8 @@ private fun TemplateCropDialog(
     onApply: (Bitmap) -> Unit,
 ) {
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        onDismissRequest = {},
+        properties = explicitDialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth().padding(16.dp),

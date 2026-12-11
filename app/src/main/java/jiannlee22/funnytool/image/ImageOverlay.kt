@@ -244,7 +244,7 @@ internal fun ImageOverlayCrop(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CompactToolbarChip("重拍", enabled = !saving, onClick = retake)
-                    CompactToolbarChip("关闭", enabled = !saving, onClick = close)
+                    CompactToolbarChip("取消", enabled = !saving, onClick = close)
                 }
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {

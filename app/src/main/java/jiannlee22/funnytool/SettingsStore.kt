@@ -3,6 +3,7 @@ package jiannlee22.funnytool
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 
 private val Context.settingsDataStore by preferencesDataStore("regions")
 private const val TIMED_REGION_IMPORT_LIMIT = 1024
@@ -40,6 +42,15 @@ class SettingsStore(private val context: Context, scope: CoroutineScope) {
     private val dataStore = context.settingsDataStore
     // This key is deliberately stable across schema versions.
     private val key = stringPreferencesKey("config_json_v1")
+    private val themeKey = booleanPreferencesKey("dark_theme")
+    val darkTheme = dataStore.data.map { it[themeKey] ?: true }
+        .catch { if (it is IOException) emit(true) else throw it }
+        .stateIn(scope, SharingStarted.Eagerly, true)
+
+    suspend fun setDarkTheme(enabled: Boolean) {
+        dataStore.edit { it[themeKey] = enabled }
+    }
+
     val state = dataStore.data.map { preferences ->
         runCatching { decode(preferences[key]) }
             .fold({ StoredSettings(it, loaded = true) }, {

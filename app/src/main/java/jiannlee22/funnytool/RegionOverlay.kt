@@ -69,6 +69,46 @@ internal fun OverlayStatusDot(color: Color) {
 }
 
 @Composable
+internal fun RegionMoveHandle(
+    dragKey: Any,
+    description: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onDragStart: () -> Unit = {},
+    onDragEnd: () -> Unit = {},
+    onDragCancel: () -> Unit = {},
+    onDrag: (Offset) -> Unit,
+) {
+    val start by rememberUpdatedState(onDragStart)
+    val end by rememberUpdatedState(onDragEnd)
+    val cancel by rememberUpdatedState(onDragCancel)
+    val move by rememberUpdatedState(onDrag)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier
+            .height(36.dp)
+            .pointerInput(dragKey, enabled) {
+                if (!enabled) return@pointerInput
+                detectDragGestures(
+                    onDragStart = { start() },
+                    onDragEnd = { end() },
+                    onDragCancel = { cancel() },
+                ) { change, delta ->
+                    change.consume()
+                    move(delta)
+                }
+            }
+            .semantics { contentDescription = description },
+    ) {
+        Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+            Text("✥ 移动", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
 internal fun CollapsedToolbarCapsule(
     dotColor: Color,
     label: String,
@@ -603,33 +643,13 @@ fun RegionEditor(config: AppConfig, onChange: (AppConfig) -> Unit) {
                             )
                         }
                         val moveHandle: @Composable () -> Unit = {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .pointerInput(regionId) {
-                                        detectDragGestures(
-                                            onDragEnd = { maybeFlipStem(regionId) },
-                                        ) { change, dragAmount ->
-                                            change.consume()
-                                            updateRegion(regionId) {
-                                                it.copy(centerX = it.centerX + dragAmount.x, centerY = it.centerY + dragAmount.y)
-                                            }
-                                        }
-                                    }
-                                    .semantics { contentDescription = "按住拖动移动区域" },
-                            ) {
-                                Box(
-                                    Modifier.padding(horizontal = 10.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        "✥ 移动",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        fontWeight = FontWeight.Bold,
-                                    )
+                            RegionMoveHandle(
+                                dragKey = regionId,
+                                description = "按住拖动移动区域",
+                                onDragEnd = { maybeFlipStem(regionId) },
+                            ) { delta ->
+                                updateRegion(regionId) {
+                                    it.copy(centerX = it.centerX + delta.x, centerY = it.centerY + delta.y)
                                 }
                             }
                         }

@@ -30,9 +30,11 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
@@ -393,7 +395,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         try {
             editor = composeWindow().apply {
                 setContent {
-                    FunnyTheme {
+                    OverlayTheme {
                         editingConfig?.let { config ->
                             RegionEditor(config) { editingConfig = it }
                         }
@@ -459,6 +461,12 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
     }
 
+    @Composable
+    private fun OverlayTheme(content: @Composable () -> Unit) {
+        val darkTheme by (application as FunnyToolApp).store.darkTheme.collectAsStateWithLifecycle()
+        FunnyTheme(darkTheme, content)
+    }
+
     @SuppressLint("RtlHardcoded") // Physical screen coordinates must use a fixed left origin.
     private fun params(width: Int, height: Int) = WindowManager.LayoutParams(
         width, height, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -480,7 +488,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         toolbarParams = layout
         toolbar = composeWindow().apply {
             setContent {
-                FunnyTheme {
+                OverlayTheme {
                     OverlayToolbar(
                         service = this@TapAccessibilityService,
                         initialCollapsed = initialCollapsed,
@@ -544,7 +552,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         layout.title = "FunnyTool image controls"
         val view = composeWindow().apply {
             visibility = if (imageSampling) View.INVISIBLE else View.VISIBLE
-            setContent { FunnyTheme {
+            setContent { OverlayTheme {
                 ImageOverlayToolbar(
                     initialCollapsed = initialCollapsed,
                     onCollapsedChange = { collapsed ->
@@ -682,7 +690,7 @@ class TapAccessibilityService : AccessibilityService(), LifecycleOwner, SavedSta
         val layout = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
         layout.title = "FunnyTool image crop"
         val view = composeWindow().apply {
-            setContent { FunnyTheme {
+            setContent { OverlayTheme {
                 ImageOverlayCrop(
                     preview = preview,
                     groupName = selectedGroup.name,
